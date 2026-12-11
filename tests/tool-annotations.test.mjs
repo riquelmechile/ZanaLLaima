@@ -5,6 +5,9 @@ import {DESTRUCTIVE_TOOLS,REMOTE_INSTRUCTIONS,REMOTE_TOOL_NAMES,toolAnnotations}
 test('anotaciones: solo las tools que fusionan, cancelan o comprometen piden aprobación destructiva',()=>{
   for(const name of ['zana_merge','zana_mission_cancel','zana_project_run_cancel','zana_budget_extend','zana_bootstrap_execute'])
     assert.equal(toolAnnotations(name,false).destructiveHint,true,name);
+  // 0.11.1: reemplaza la protección de la rama default y da permisos a la revisora; habilita merges sin preguntar.
+  assert.equal(toolAnnotations('zana_bootstrap_setup',false).destructiveHint,true);
+  assert.equal(toolAnnotations('zana_project_run_start',false).destructiveHint,true);
   for(const name of ['zana_mission_init','zana_ds_github','zana_review_request','zana_review_claim','zana_review_finalize',
     'zana_memory_save','zana_checks_start','zana_correction_start','zana_mission_adopt'])
     assert.equal(toolAnnotations(name,false).destructiveHint,false,name);

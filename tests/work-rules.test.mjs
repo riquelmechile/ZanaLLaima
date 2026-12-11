@@ -56,7 +56,7 @@ test('reglas del verificador en zana-4r, review-reliability y review-discipline;
   assert.match(odd,/`CHECKS_FAILED`: lee `logTail`, haz un commit de corrección por job y vuelve a llamarla\. Si el mismo job falla dos veces, para y avisa al usuario/);
   assert.match(odd,/`APPROVE`: `zana_merge` con `summary`[^\n]*Cierra y archiva sola[^\n]*`REQUEST_CHANGES`: `zana_correction_start`/);
   assert.doesNotMatch(odd,/\b400\b|\b5000\b/,'zana-odd no fija números de límites');
-  assert.ok(Buffer.byteLength(odd)<=4500,'zana-odd cabe en 4500 bytes: '+Buffer.byteLength(odd));
+  assert.ok(Buffer.byteLength(odd)<=5000,'zana-odd cabe en 5000 bytes: '+Buffer.byteLength(odd));
   const rdd=read('docs/solo-rdd.md').split('**No prueba:**')[1];
   assert.match(rdd,/vuelve alcanzable \(`ACTIVATED`\), no se etiquete `PREEXISTING`/);
   assert.match(rdd,/el servidor no la busca en el árbol de `baseSha`/);

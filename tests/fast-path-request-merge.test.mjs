@@ -81,8 +81,10 @@ test('request inicia los checks, sondea y responde CHECKS_PENDING sin ticket ni 
     const m=await open(f);
     const first=await f.call('zana_review_request',{missionId:m.missionId},m.author);
     assert.equal(first.error,undefined,first.error);
-    assert.deepEqual({...first,checkId:null},{ticket:null,state:'CHECKS_PENDING',checkId:null,sha:sha('a'),retryAfterSeconds:20,
-      hint:'vuelve a llamar zana_review_request'});
+    // 0.11.1: CHECKS_PENDING trae cuántos check runs tiene el SHA y la nota de checks.start.
+    assert.deepEqual({...first,checkId:null,note:null},{ticket:null,state:'CHECKS_PENDING',checkId:null,sha:sha('a'),retryAfterSeconds:20,
+      runs:0,note:null,hint:'vuelve a llamar zana_review_request'});
+    assert.match(first.note,/^Dispatched /);
     assert.match(first.checkId,/^[0-9a-f-]{36}$/);
     assert.equal(f.api.state.dispatches.length,1,'el servidor despachó el workflow de checks');
     assert.deepEqual(sleeps,[5000,5000,5000,5000,5000,5000],'sondea cada 5 s hasta 30 s');

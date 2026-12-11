@@ -239,10 +239,11 @@ test('una fila vieja sin ttlMs, name ni notice sigue funcionando y se renueva a 
   const t=setup();
   try{
     const legacy={schema:'zana.evsub.v1',id:'sub_legacy',ownerClient:me.clientId,host:me.host,url:HOOK+'vieja',secret:SECRET,
-      expiresAt:iso(T0-2*DAY),verifiedAt:iso(T0-9*DAY)};
+      expiresAt:iso(T0+3*DAY),verifiedAt:iso(T0-4*DAY)};
     t.putRow('evsub',legacy);
+    // Todavía viva: una legacy ya vencida no tiene gracia (tests/review-events-fixes.test.mjs).
     const s=eventStatus(t.db,{now:T0});
-    assert.deepEqual([s.subscriptions,s.graced,s.missing.includes(REVIEW_EVENT)],[0,1,false]);
+    assert.deepEqual([s.subscriptions,s.graced,s.missing.includes(REVIEW_EVENT)],[1,0,false]);
     assert.equal(t.queue(1),1);
     assert.equal(await t.flush(),1);
     assert.equal(t.posts[0].url,HOOK+'vieja');

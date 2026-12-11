@@ -74,8 +74,8 @@ export function reviewerMonitorStatus(db,sessionId){
   const reason=writerMarked?'WRITER':
     !row||!(db.prepare('SELECT value FROM metadata WHERE key=?').get(WRITER_EPOCH_KEY)?.value<row.created_at)
       ?'BEFORE_EPOCH':
-    !db.prepare('SELECT 1 FROM review_tickets WHERE reviewer_session=? AND claimed_at>=? LIMIT 1')
-      .get(sessionId,row.created_at)?'NO_PRIOR_CLAIM':
+    !(db.prepare('SELECT 1 FROM review_tickets WHERE reviewer_session=? AND claimed_at>=? LIMIT 1')
+      .get(sessionId,row.created_at)||priorClaims(db,sessionId).some(x=>x.claimedAt>=row.created_at))?'NO_PRIOR_CLAIM':
     db.prepare('SELECT 1 FROM remote_activity WHERE session_id=? LIMIT 1').get(sessionId)||
     db.prepare('SELECT 1 FROM remote_missions WHERE created_session=? LIMIT 1').get(sessionId)||
     db.prepare('SELECT 1 FROM review_tickets WHERE author_session=? LIMIT 1').get(sessionId)
@@ -89,9 +89,28 @@ export const sessionIsMissionAuthor=(db,sessionId,missionId)=>Boolean(db&&(
   db.prepare('SELECT 1 FROM remote_missions WHERE mission_id=? AND created_session=?').get(missionId,sessionId)||
   db.prepare("SELECT 1 FROM remote_activity WHERE session_id=? AND mission_id=? AND kind IN ('UNIT_START','UNIT_REBIND','MISSION_ADOPT') LIMIT 1")
     .get(sessionId,missionId)));
-// A session that claimed any ticket of the mission stays read-only on it.
-export const sessionReviews=(db,sessionId,missionId)=>Boolean(db?.prepare(
-  'SELECT 1 FROM review_tickets WHERE reviewer_session=? AND mission_id=? LIMIT 1').get(sessionId,missionId));
+// Claims liberados por inactividad: review_tickets.reviewer_session solo guarda el ÚLTIMO claim, así
+// que cuando otra sesión reclama el ticket liberado la anterior desaparecería de esa columna. Se anotan
+// aparte, por sesión (hasta MAX_PRIOR_CLAIMS, los más nuevos), en la misma transacción que libera.
+export const PRIOR_CLAIM_KEY='zana:review-prior:';
+export const MAX_PRIOR_CLAIMS=50;
+export function priorClaims(db,sessionId){
+  const raw=db?.prepare('SELECT value FROM metadata WHERE key=?').get(PRIOR_CLAIM_KEY+sessionId)?.value;
+  let list=null;
+  try{list=raw?JSON.parse(raw):null;}catch{list=null;}
+  return Array.isArray(list)?list.filter(x=>x&&typeof x.ticketId==='string'&&typeof x.missionId==='string'&&typeof x.claimedAt==='string'):[];
+}
+export function rememberPriorClaim(db,sessionId,{ticketId,missionId,claimedAt}){
+  if(typeof sessionId!=='string'||!sessionId)return;
+  const list=[...priorClaims(db,sessionId).filter(x=>x.ticketId!==ticketId),{ticketId,missionId,claimedAt:claimedAt??nowIso()}];
+  db.prepare('INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .run(PRIOR_CLAIM_KEY+sessionId,JSON.stringify(list.slice(-MAX_PRIOR_CLAIMS)));
+}
+// A session that claimed any ticket of the mission stays read-only on it,
+// también si su claim se liberó y el ticket lo tomó otra sesión.
+export const sessionReviews=(db,sessionId,missionId)=>Boolean(db&&(db.prepare(
+  'SELECT 1 FROM review_tickets WHERE reviewer_session=? AND mission_id=? LIMIT 1').get(sessionId,missionId)||
+  priorClaims(db,sessionId).some(x=>x.missionId===missionId)));
 
 function auditKey(db){
   const row=db.prepare("SELECT value FROM metadata WHERE key='remote_audit_key'").get();
@@ -130,6 +149,13 @@ export function pruneRemote(db,now=Date.now()){
     // Lens receipts go with the ticket unless the finalized review is archived.
     db.prepare('DELETE FROM review_receipts WHERE review_id=? AND review_id NOT IN (SELECT review_id FROM review_archive)').run(ticket_id);
     db.prepare('DELETE FROM review_tickets WHERE ticket_id=?').run(ticket_id);
+  }
+  // Los claims liberados duran lo que su ticket: sin ninguno vigente se borra la clave de la sesión.
+  if(old.length)for(const {key} of db.prepare('SELECT key FROM metadata WHERE key LIKE ?').all(PRIOR_CLAIM_KEY+'%')){
+    const kept=priorClaims(db,key.slice(PRIOR_CLAIM_KEY.length))
+      .filter(x=>db.prepare('SELECT 1 FROM review_tickets WHERE ticket_id=?').get(x.ticketId));
+    if(kept.length)db.prepare('UPDATE metadata SET value=? WHERE key=?').run(JSON.stringify(kept),key);
+    else db.prepare('DELETE FROM metadata WHERE key=?').run(key);
   }
   const expired=db.prepare("SELECT session_id FROM remote_sessions WHERE last_seen_at<? AND session_id NOT IN (SELECT author_session FROM review_tickets WHERE state NOT IN ('FINALIZED','STALE_SHA','EXPIRED','ABANDONED')) AND session_id NOT IN (SELECT reviewer_session FROM review_tickets WHERE reviewer_session IS NOT NULL AND state NOT IN ('FINALIZED','STALE_SHA','EXPIRED','ABANDONED'))")
     .all(before(RETENTION_DAYS.sessions));

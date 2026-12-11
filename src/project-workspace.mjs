@@ -1,7 +1,7 @@
 // Borradores de proyecto aislados por cliente OAuth, en la misma SQLite.
 // No guarda aprobaciones, credenciales ni permisos para crear repositorios.
 import {randomUUID} from 'node:crypto';
-import {startDiscovery,answerDiscovery,planNotices,REPORT_KEYS} from './project-discovery.mjs';
+import {startDiscovery,answerDiscovery,planNotices,NOTICE_KEYS} from './project-discovery.mjs';
 import {canonicalPlan} from './project-bootstrap.mjs';
 import {redactStored,envSecrets} from './redact.mjs';
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -68,8 +68,9 @@ export function updateProjectWorkspace(db,{clientId,workspaceId,expectedVersion,
   if(row.archivedAt)fail('WORKSPACE_ARCHIVED','Restaura el proyecto antes de editarlo');
   if((answers===undefined)===(plan===undefined))
     fail('INVALID_WORKSPACE_UPDATE','Enviar respuestas o plan, pero no ambos');
-  // Avisos de tolerancia del plan: campos descartados y textos normalizados, con su ruta.
-  const ignored=[];let normalized=[];
+  // Avisos de tolerancia del plan: campos descartados, textos normalizados y, aparte, los recortados
+  // por largo, con su ruta.
+  const ignored=[];let normalized=[],truncated=[];
   if(answers!==undefined){
     row.brief=answerDiscovery(row.brief,redactValue(answers));
     row.plan=null; // cualquier nueva respuesta invalida el plan anterior
@@ -86,7 +87,7 @@ export function updateProjectWorkspace(db,{clientId,workspaceId,expectedVersion,
       candidate={};
       for(const [k,v] of Object.entries(plan)){
         if(PLAN_KEYS.includes(k))candidate[k]=v;
-        else if(!REPORT_KEYS.includes(k))ignored.push('plan.'+k.slice(0,64));
+        else if(!NOTICE_KEYS.includes(k))ignored.push('plan.'+k.slice(0,64));
       }
     }
     // Se guarda la forma canónica: variantes equivalentes (espacios, NFC, forma
@@ -95,6 +96,7 @@ export function updateProjectWorkspace(db,{clientId,workspaceId,expectedVersion,
     const inner=planNotices(candidate);
     ignored.push(...inner.ignoredFields.map(x=>'plan.'+x));
     normalized=inner.normalized.map(x=>'plan.'+x);
+    truncated=(inner.truncated??[]).map(x=>'plan.'+x);
     // El chequeo de secretos también corre sobre lo que de verdad se guarda.
     if(different(canonical,redactValue(canonical)))fail('WORKSPACE_SECRET_DETECTED','Regenera el plan sin credenciales');
     const brief=canonical.brief,current=row.brief;
@@ -107,7 +109,7 @@ export function updateProjectWorkspace(db,{clientId,workspaceId,expectedVersion,
   row.version++;row.updatedAt=new Date().toISOString();
   db.prepare('UPDATE metadata SET value=? WHERE key=?').run(safe(row),key(workspaceId));
   return {...view(row),...(ignored.length?{ignoredFields:ignored.slice(0,MAX_REPORT)}:{}),
-    ...(normalized.length?{normalized}:{})};
+    ...(normalized.length?{normalized}:{}),...(truncated.length?{truncated}:{})};
 }
 
 // Página ordenada por UUID: no devuelve respuestas ni planes completos.

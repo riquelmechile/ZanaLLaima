@@ -327,7 +327,7 @@ test('slot ocupado: terminal o mergeada se archiva sola, activa y reciente respo
     // c) Activa y reciente: dice cuál es, dónde y qué hacer.
     const busy=await f.call('zana_mission_init',fast,b);
     assert.match(busy.error,new RegExp('^MISSION_ACTIVE: '+first.id+' en o/r, última actividad \\d{4}-\\d\\d-\\d\\dT[0-9:.]+Z; '+
-      'adóptala con zana_mission_adopt o cancélala con zana_mission_cancel$'));
+      'adóptala con zana_mission_adopt para terminarla o pídele al usuario cancelarla con zana_mission_cancel$'));
     assert.equal((await readState()).id,first.id);
     // zana_mission_cancel con una misión esperada distinta no cancela nada.
     assert.match((await f.call('zana_mission_cancel',{expectedMissionId:'otra-mision'},a)).error,/^MISSION_CHANGED: /);
@@ -365,6 +365,9 @@ test('slot ocupado: un ticket de revisión vigente o ZANA_MISSION_IDLE_PARK_HOUR
     await age(m.id);
     assert.match((await f.call('zana_mission_init',fast,b)).error,/^MISSION_ACTIVE: /);
     await remoteWrite(db=>db.prepare("UPDATE review_tickets SET state='EXPIRED' WHERE mission_id=?").run(m.id));
+    // 0.11.1: con su PR todavía abierto tampoco se estaciona (trabajo entregado); cerrado sin merge, sí.
+    assert.match((await f.call('zana_mission_init',fast,b)).error,/^MISSION_ACTIVE: .*, PR #7 abierto; /);
+    f.api.state.pulls[0].state='closed';
     assert.equal((await f.call('zana_mission_init',fast,b)).parked.missionId,m.id);
   }finally{await f.cleanup();}
   const g=await remoteFixture({envExtra:{ZANA_MISSION_IDLE_PARK_HOURS:'0'}});

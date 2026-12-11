@@ -118,16 +118,22 @@ export function createChecks({github,config,remoteWrite,remoteRead,missionContex
         throw new Error('CHECKS_POLICY_CHANGED: workflow changed since checks_start; start a new check');
       const toolMs=config.toolDeadlineMs??TOOL_DEADLINE_MS;
       const deadline=createDeadline(toolMs-(waitSeconds?WAIT_SAFETY_MS:0),now);
-      const read=()=>deadline.step(()=>verdict(ctx.repo,row.sha),'check-runs',
-        {fallback:{state:'UNKNOWN',sha:row.sha,missing:[],runs:[]}});
+      // `cut` es lo que devuelve step cuando el deadline interno no deja leer (y anota 'check-runs' en partial).
+      const cut={state:'UNKNOWN',sha:row.sha,missing:[],runs:[]};
+      const read=()=>deadline.step(()=>verdict(ctx.repo,row.sha),'check-runs',{fallback:cut});
       let result=await read();
       const waitFrom=now(),waitEnd=startedAt+Math.min(waitSeconds*1000,toolMs-WAIT_MARGIN_MS);
       let waitedMs=0,waitError=null;
       while(result.state==='PENDING'&&!waitError&&now()<waitEnd){
         await sleep(Math.min(POLL_MS,waitEnd-now()));
-        // Un fallo al re-consultar no bota la espera: queda el último PENDING leído.
-        try{result=await read();}catch(error){waitError=shortCause(error);}
+        // Un fallo al re-consultar no bota la espera: queda el último PENDING leído. Lo mismo si el
+        // deadline interno se agota durante la espera: la respuesta es ese último PENDING, con
+        // 'check-runs' en `partial`, y no el UNKNOWN del corte.
+        let next=result;
+        try{next=await read();}catch(error){waitError=shortCause(error);}
         waitedMs=now()-waitFrom;
+        if(next===cut)break;
+        result=next;
       }
       let head=null,headError=null;
       try{head=await deadline.step(()=>github.branchHead(ctx.repo,ctx.branch),'branch-head',{fallback:null});}

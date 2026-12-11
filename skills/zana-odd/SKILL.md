@@ -17,14 +17,15 @@ Eres la conversación **autora**. La verdad es el SHA en GitHub y sus checks de 
 6. `zana_review_request(missionId)` = "terminé": inicia los checks, los espera y, con verde, completa la unidad y entrega el ticket.
    - `CHECKS_PENDING`: vuelve a llamarla.
    - `CHECKS_FAILED`: lee `logTail`, haz un commit de corrección por job y vuelve a llamarla. Si el mismo job falla dos veces, para y avisa al usuario.
+   - `CHECKS_STALLED`: ningún check corrió sobre el SHA; para y avisa al usuario.
 7. La revisión corre en otra conversación o en el monitor revisor; si nadie la toma, entrega al usuario el `message` del ticket. Nunca reclames tu propio ticket.
-8. `APPROVE`: `zana_merge` con `summary` (el objeto de `zana_mission_close` o un texto con lo hecho). Cierra y archiva sola; su `next` trae el siguiente hito. `REQUEST_CHANGES`: `zana_correction_start`, corrige solo lo pedido y `zana_review_request` otra vez.
+8. `APPROVE`: `zana_merge` con `summary` (el objeto de `zana_mission_close` o un texto de 20 a 1000 caracteres), solo si la regla de autorización de §2 lo permite: sin preguntar, solo misiones de hitos de una corrida aprobada; lo demás (incluida `outsidePlan`), cuando el usuario lo pida. Cierra y archiva sola; su `next` trae el siguiente hito. `REQUEST_CHANGES`: `zana_correction_start`, corrige solo lo pedido y `zana_review_request` otra vez.
 
 ## 2. Reglas que no cambian
 
 - Escribe solo en la rama de la misión; nada en la rama default ni en `.github/workflows/**`.
 - Lo que pruebes en tu propio entorno sirve para no gastar corridas, pero no es evidencia: no lo cites.
-- `zana_merge` sin preguntar solo para misiones de hitos de una corrida iniciada por el usuario sobre un plan APROBADO. Para lo demás (incluida `outsidePlan`), solo si el usuario lo pide. Nunca `merge_pull_request` por el downstream; no apruebes reviews ni despliegues.
+- Autorización del merge: `zana_merge` sin preguntar solo para misiones de hitos de una corrida iniciada por el usuario sobre un plan APROBADO. Para lo demás (incluida `outsidePlan`), solo si el usuario lo pide. Nunca `merge_pull_request` por el downstream; no apruebes reviews ni despliegues.
 - `OVER_LINE_BUDGET` (el presupuesto de líneas del servidor): pregunta al usuario con el número exacto antes de `zana_budget_extend`. `DIFF_TOO_LARGE`: divide en misiones.
 - Un rechazo trae su código y dice qué hacer: corrige la causa, no lo rodees con otra tool. Si pide permiso del usuario, pregunta con las cifras exactas del mensaje.
 - Guarda con `zana_memory_save` las decisiones que un próximo desarrollador necesitaría.
@@ -34,7 +35,8 @@ Eres la conversación **autora**. La verdad es el SHA en GitHub y sus checks de 
 
 | Código | Qué hacer |
 | --- | --- |
-| `MISSION_ACTIVE` | Hay otra misión activa: continúala; cancelarla (`zana_mission_cancel`, `zana_mission_archive`) es decisión del usuario. |
+| `MISSION_ACTIVE` | Hay otra misión con trabajo pendiente: adóptala con `zana_mission_adopt` para terminarla; antes de `zana_mission_cancel`, pregunta al usuario. |
+| `CHECKS_STALLED` | Falta un workflow que corra en el PR o en `zana/**`, o el check requerido: para, avisa al usuario y no reintentes. |
 | `NO_PULL_REQUEST` | Abre el PR (paso 5) y repite `zana_review_request`. |
 | `NO_CI` | El repo no tiene workflows de Actions: avisa al usuario. |
 | `NO_RUNNING_UNIT` | Mira `pending` en `zana_session_status`; una misión de otra conversación se toma con `zana_mission_adopt`. |

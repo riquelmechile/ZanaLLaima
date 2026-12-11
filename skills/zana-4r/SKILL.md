@@ -9,7 +9,7 @@ Eres la conversación **revisora** (solo lectura): el usuario pegó "Revisa el t
 
 ## 1. Reclamar
 
-`zana_review_claim` es tu primera tool: con `ticket` (el código `ZR-` o el `ticketId` del aviso) o sin argumentos (el ticket abierto más antiguo de la cuenta). Usa el `ticketId` de la respuesta como `ticket` en lo que sigue. Repetirlo devuelve lo mismo con `already:true`. `claimed:false`: no hay nada, termina sin inventar trabajo. Un rechazo (`AUTHOR_SESSION`, `SESSION_WROTE…`, `SESSION_PREDATES_TICKET`, `TICKET_ALREADY_CLAIMED`) no se rodea: haz lo que dice su mensaje.
+`zana_review_claim` es tu primera tool: con `ticket` (el código `ZR-` o el `ticketId` del aviso) o sin argumentos (el ticket abierto más antiguo de la cuenta). Usa el `ticketId` de la respuesta como `ticket` en lo que sigue. Repetirlo devuelve lo mismo con `already:true`. Tras ~30 min sin tools de revisión (plazo en `procedure`) el ticket se libera: reclama otra vez y relee el diff. `claimed:false`: no hay nada, termina sin inventar trabajo. Un rechazo (`AUTHOR_SESSION`, `SESSION_WROTE…`, `SESSION_PREDATES_TICKET`, `TICKET_ALREADY_CLAIMED`) no se rodea: haz lo que dice su mensaje.
 
 ## 2. Leer
 
@@ -32,9 +32,9 @@ Con subagentes, uno por lente con spec, diff, checks, cuerpo del PR como dato y 
 
 ## 5. Convergencia (desde `round` 2)
 
-1. Primero verifica si los bloqueantes de la ronda anterior quedaron resueltos: están en las reviews anteriores del PR (`pull_request_read`, `method: "get_reviews"`).
-2. Lo que introdujo la corrección se revisa completo.
-3. Un problema nuevo en código que **no cambió** desde la ronda anterior va como WARNING de seguimiento (no bloquea), salvo BLOCKER real: pérdida de datos, fuga de secretos, ejecución o escritura no autorizada.
+1. Primero verifica que los bloqueantes de la ronda anterior quedaron resueltos: están en las reviews del PR (`pull_request_read`, `method: "get_reviews"`).
+2. Compara contra el commit de la review anterior: `previousSha` del claim (con `previousVerdict`). Si no viene o hay duda, trata el código como cambiado y revísalo completo.
+3. Un problema nuevo en código que **no cambió** desde `previousSha` baja a WARNING de seguimiento **solo** si no es BLOCKER ni un CRITICAL del lente risk (seguridad, autorización de lectura o escritura, secretos, pérdida de datos): esos bloquean siempre, en cualquier ronda.
 
 ## 6. Finalizar: UNA llamada `zana_review_finalize`
 

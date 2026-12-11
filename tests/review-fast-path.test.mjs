@@ -7,7 +7,7 @@ import {readFileSync} from 'node:fs';
 import {remoteFixture,readDiff,sha,REVIEWER_LOGIN} from './helpers/remote-fixture.mjs';
 import {remoteRead,remoteWrite,transact,readState} from '../src/store.mjs';
 import {queueEvent,REVIEW_EVENT,REVIEW_DONE_EVENT} from '../src/mcp-events.mjs';
-import {createReview,CLAIM_PROCEDURE,MAX_REMINDERS,REMIND_KEY,LENSES} from '../src/remote-review.mjs';
+import {createReview,CLAIM_PROCEDURE,claimProcedure,MAX_REMINDERS,REMIND_KEY,LENSES} from '../src/remote-review.mjs';
 import {remoteConfig} from '../src/remote-config.mjs';
 
 const SECRET='whsec_'+Buffer.alloc(32,5).toString('base64');
@@ -51,7 +51,9 @@ test('finalize con los 4 lentes en la misma llamada publica la review; repetirlo
   try{
     const {req,reviewer,claim,id}=await claimed(f);
     assert.equal(claim.round,1);
-    assert.equal(claim.procedure,CLAIM_PROCEDURE);
+    // procedure: el procedimiento más el plazo de liberación por inactividad (30 min por defecto).
+    assert.equal(claim.procedure,claimProcedure(30));
+    assert.ok(claim.procedure.startsWith(CLAIM_PROCEDURE)&&/Si pasan 30 min sin llamar tools de revisión/.test(claim.procedure));
     assert.ok(CLAIM_PROCEDURE.length<=600&&/zana_review_diff/.test(CLAIM_PROCEDURE)&&/UNA llamada zana_review_finalize/.test(CLAIM_PROCEDURE));
     assert.deepEqual([claim.skill,claim.skills,claim.instructions,claim.already],['zana-4r',undefined,undefined,undefined]);
     await readDiff(f.call,req.ticket,reviewer);
@@ -159,7 +161,7 @@ test('claim repetido de la misma sesión es idempotente (código, id o sin argum
       const again=await f.call('zana_review_claim',args,reviewer);
       assert.deepEqual([again.error,again.state,again.already,again.ticketId,again.round],[undefined,'CLAIMED',true,id,1],JSON.stringify(args));
       assert.deepEqual(again.progress,{unread:[],submitted:['risk']});
-      assert.equal(again.procedure,CLAIM_PROCEDURE);
+      assert.equal(again.procedure,claimProcedure(30));
     }
     const after=(await tickets())[0];
     assert.deepEqual([after.state,after.reviewer_session,after.claimed_at],['CLAIMED',reviewer.sessionId,before.claimed_at]);
@@ -392,7 +394,7 @@ test('queueEvent: reminder cambia el id del aviso y sin reminder el id no cambia
 test('ZANA_REVIEW_CLAIM_IDLE_MINUTES y ZANA_REVIEW_REMIND_MINUTES: valores por defecto y validación',()=>{
   const base={ZANA_GITHUB_REPOS:'o/r'};
   const config=remoteConfig(base);
-  assert.deepEqual([config.reviewClaimIdleMinutes,config.reviewRemindMinutes],[20,15]);
+  assert.deepEqual([config.reviewClaimIdleMinutes,config.reviewRemindMinutes],[30,15]);
   const set=remoteConfig({...base,ZANA_REVIEW_CLAIM_IDLE_MINUTES:'0',ZANA_REVIEW_REMIND_MINUTES:'240'});
   assert.deepEqual([set.reviewClaimIdleMinutes,set.reviewRemindMinutes],[0,240]);
   assert.equal(remoteConfig({...base,ZANA_REVIEW_CLAIM_IDLE_MINUTES:'240',ZANA_REVIEW_REMIND_MINUTES:'1'}).reviewRemindMinutes,1);
@@ -404,7 +406,7 @@ test('ZANA_REVIEW_CLAIM_IDLE_MINUTES y ZANA_REVIEW_REMIND_MINUTES: valores por d
 
 test('skill zana-4r: una sola carga, 4 listas de chequeo, convergencia y UNA llamada finalize con lenses',()=>{
   const text=readFileSync(new URL('../skills/zana-4r/SKILL.md',import.meta.url),'utf8');
-  assert.ok(Buffer.byteLength(text)<=5500,'zana-4r pesa '+Buffer.byteLength(text)+' bytes');
+  assert.ok(Buffer.byteLength(text)<=5800,'zana-4r pesa '+Buffer.byteLength(text)+' bytes');
   for(const l of LENSES)assert.match(text,new RegExp('^- \\*\\*'+l+'\\*\\*: ','m'),l);
   assert.match(text,/Esta skill basta; `review-discipline` y `review-<lente>` son detalle opcional/);
   assert.match(text,/`zana_review_claim` es tu primera tool/);
@@ -415,9 +417,9 @@ test('skill zana-4r: una sola carga, 4 listas de chequeo, convergencia y UNA lla
   assert.match(text,/\*\*Verde no es cobertura\*\*/);
   // Regla de convergencia.
   assert.match(text,/## 5\. Convergencia \(desde `round` 2\)/);
-  assert.match(text,/Primero verifica si los bloqueantes de la ronda anterior quedaron resueltos: están en las reviews anteriores del PR/);
-  assert.match(text,/Lo que introdujo la corrección se revisa completo/);
-  assert.match(text,/código que \*\*no cambió\*\* desde la ronda anterior va como WARNING de seguimiento \(no bloquea\), salvo BLOCKER real: pérdida de datos, fuga de secretos, ejecución o escritura no autorizada/);
+  assert.match(text,/Primero verifica que los bloqueantes de la ronda anterior quedaron resueltos: están en las reviews del PR/);
+  assert.match(text,/Compara contra el commit de la review anterior: `previousSha` del claim[^.]*\. Si no viene o hay duda, trata el código como cambiado y revísalo completo/);
+  assert.match(text,/código que \*\*no cambió\*\* desde `previousSha` baja a WARNING de seguimiento \*\*solo\*\* si no es BLOCKER ni un CRITICAL del lente risk \(seguridad, autorización de lectura o escritura, secretos, pérdida de datos\): esos bloquean siempre, en cualquier ronda/);
   // El ejemplo de la única llamada es JSON válido con los 4 lentes.
   const example=JSON.parse(/```json\n([\s\S]*?)\n```/.exec(text)[1]);
   assert.deepEqual(example.lenses.map(l=>l.lens),[...LENSES]);

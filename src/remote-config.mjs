@@ -54,7 +54,7 @@ export function remoteConfig(env=process.env){
   return Object.freeze({repos,reviewerLogin,publicOrigin,distinctReviewerClient:distinct==='true',githubFullAccess:full==='true',
     claimTtlMinutes:int(env.ZANA_TICKET_CLAIM_TTL_MINUTES,240,10,10080,'ZANA_TICKET_CLAIM_TTL_MINUTES'),
     // Claim sin actividad de la revisora: vuelve a OPEN (0 = desactivado). Recordatorio de un ticket OPEN sin reclamar.
-    reviewClaimIdleMinutes:int(env.ZANA_REVIEW_CLAIM_IDLE_MINUTES,20,0,240,'ZANA_REVIEW_CLAIM_IDLE_MINUTES'),
+    reviewClaimIdleMinutes:int(env.ZANA_REVIEW_CLAIM_IDLE_MINUTES,30,0,240,'ZANA_REVIEW_CLAIM_IDLE_MINUTES'),
     reviewRemindMinutes:int(env.ZANA_REVIEW_REMIND_MINUTES,15,1,240,'ZANA_REVIEW_REMIND_MINUTES'),
     // Horas sin actividad tras las que zana_mission_init estaciona sola la misión que ocupa el slot (0 = desactivado).
     missionIdleParkHours:int(env.ZANA_MISSION_IDLE_PARK_HOURS,6,0,720,'ZANA_MISSION_IDLE_PARK_HOURS'),

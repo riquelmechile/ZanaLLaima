@@ -10,16 +10,16 @@ Vía rápida: el servidor maneja solo la maquinaria (unidad, lease, checks, cier
 
 - `zana_mission_init` acepta solo `objective` y `github`: unidad `code` por defecto, presupuesto de vía rápida (lease de 1 h, misión de 7 días, 8 rondas de revisión) y unidad arrancada para la sesión que llama. La respuesta trae `unit` y `next`. Los errores de validación terminan con un ejemplo mínimo.
 - Lease automático: al escribir por `zana_ds_github` o completar, el servidor renueva o recupera el lease de la sesión autora sin gastar intentos y arranca la unidad de código lista. `zana_correction_start` y `zana_mission_adopt` dejan la unidad ligada a la sesión.
-- Slot de misión: una misión terminal se archiva sola al iniciar otra; una sin actividad por `ZANA_MISSION_IDLE_PARK_HOURS` (6 por defecto, 0 lo apaga) y sin ticket vigente se cancela y archiva con `AUTO_PARKED_IDLE`; si no, `MISSION_ACTIVE` dice qué hacer. `zana_mission_cancel` acepta `expectedMissionId`.
+- Slot de misión: una misión terminal se archiva sola al iniciar otra; una sin actividad por `ZANA_MISSION_IDLE_PARK_HOURS` (6 por defecto, 0 lo apaga) se cancela y archiva con `AUTO_PARKED_IDLE` solo si no pierde trabajo entregado (sin PR abierto, sin ticket vigente, sin APPROVE por fusionar) y la creó el mismo cliente; si no, `MISSION_ACTIVE` dice qué hay y qué hacer. `zana_mission_cancel` acepta `expectedMissionId`.
 - `zana_mission_status` y `zana_next_batch` sin misión responden un estado neutro en vez de error.
-- `zana_review_request` inicia los checks si faltan, espera hasta unos 30 s y responde `CHECKS_PENDING` o `CHECKS_FAILED` sin emitir ticket ni gastar ronda; con checks verdes completa sola la unidad de código.
+- `zana_review_request` inicia los checks si faltan, espera hasta unos 30 s y responde `CHECKS_PENDING` o `CHECKS_FAILED` sin emitir ticket ni gastar ronda, y `CHECKS_STALLED` si a los 10 minutos ningún check corrió sobre el SHA; con checks verdes completa sola la unidad de código y relee el head antes de emitir el ticket (`HEAD_MOVED`).
 - `zana_merge` acepta `summary`, cierra y archiva la misión tras `MERGED` y devuelve `next` con los hitos listos de la corrida. El reintento sobre una misión ya fusionada es idempotente, igual que `zana_mission_close` y `zana_mission_archive` después del cierre automático.
 
 ### Revisión
 
 - `zana_review_finalize` acepta los cuatro lentes en `lenses`, en una sola llamada; `zana_review_diff` acepta `pages`.
-- `zana_review_claim` es idempotente para la sesión que ya reclamó (antes un corte tras reclamar dejaba el ticket trabado), responde `claimed:false` cuando no hay nada pendiente, trae `procedure` y `round`, y tolera que falle la lectura de checks.
-- Tickets que se destraban solos: uno `CLAIMED` sin actividad por `ZANA_REVIEW_CLAIM_IDLE_MINUTES` (20) vuelve a `OPEN` y se reavisa; uno `OPEN` sin reclamar recibe hasta 16 recordatorios cada `ZANA_REVIEW_REMIND_MINUTES` (15) antes de `EXPIRED`.
+- `zana_review_claim` es idempotente para la sesión que ya reclamó (antes un corte tras reclamar dejaba el ticket trabado), responde `claimed:false` cuando no hay nada pendiente, trae `procedure`, `round` y el SHA y veredicto de la ronda anterior, y tolera que falle la lectura de checks.
+- Tickets que se destraban solos: uno `CLAIMED` sin actividad por `ZANA_REVIEW_CLAIM_IDLE_MINUTES` (30) vuelve a `OPEN` y se reavisa, y la sesión que lo tenía sigue en solo lectura; uno `OPEN` sin reclamar recibe hasta 16 recordatorios cada `ZANA_REVIEW_REMIND_MINUTES` (15) antes de `EXPIRED`.
 - Skill `zana-4r` en una sola carga, con los cuatro lentes y una regla de convergencia para las rondas siguientes.
 
 ### Avisos y trabajo pendiente
@@ -35,12 +35,12 @@ Vía rápida: el servidor maneja solo la maquinaria (unidad, lease, checks, cier
 
 ### Plan y límites
 
-- `zana_project_plan_draft` tolera campos de más (`ignoredFields`), normaliza textos recuperables (`normalized`), acepta `checkedAt` como alias y explica cada error con ruta y regla. La descripción de la tool trae un ejemplo con los nombres exactos.
+- `zana_project_plan_draft` tolera campos de más (`ignoredFields`), normaliza textos recuperables (`normalized`, y `truncated` cuando recorta), acepta `checkedAt` como alias y explica cada error con ruta y regla. La descripción de la tool trae un ejemplo con los nombres exactos.
 - Valores por defecto: presupuesto de líneas del PR 1200 (`ZANA_PR_LINE_BUDGET` sigue mandando), tope de la ronda de corrección 600 y hasta 12 rondas de revisión configurables.
 
 ### Superficie MCP
 
-- `destructiveHint` queda solo en las tools que de verdad destruyen o comprometen (merge, cancelaciones, extensión de presupuesto, creación de repositorio, REST administrativo); el resto de las escrituras se declara aditivo y se agrega `openWorldHint`.
+- `destructiveHint` queda solo en las tools que de verdad destruyen o comprometen (merge, cancelaciones, extensión de presupuesto, creación y configuración de repositorio, inicio de corrida, REST administrativo); el resto de las escrituras se declara aditivo y se agrega `openWorldHint`.
 - Instrucciones del servidor y skills `zana-odd` y `zana-project-orchestrator` reescritas para la vía rápida.
 - `cross-spawn` actualizado por la auditoría de dependencias de CI.
 

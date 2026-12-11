@@ -31,6 +31,10 @@ const ID_RULE='a-z, 0-9 y guion, empieza con letra, máx. 48';
 const AS_RETURNED='; usa el brief tal como lo devolvió el servidor';
 // Claves del informe de tolerancia: avisos que acompañan a un plan, nunca parte de él.
 export const REPORT_KEYS=Object.freeze(['ignoredFields','normalized']);
+// Todas las claves de aviso que puede traer la respuesta de un borrador: las del informe y
+// `truncated` (rutas de los textos que se RECORTARON por largo: ahí se perdió contenido; también
+// figuran en `normalized`). Quien recibe un plan las quita antes de validarlo.
+export const NOTICE_KEYS=Object.freeze([...REPORT_KEYS,'truncated']);
 
 function fail(code,message){
   const e=new Error(`${code}: ${message}`);e.code=code;throw e;
@@ -38,7 +42,7 @@ function fail(code,message){
 // Qué llegó, sin repetir el valor: un error nunca devuelve contenido del llamador.
 const got=value=>value===undefined?'nada':value===null?'null':Array.isArray(value)?'una lista':
   typeof value==='string'?'texto de '+value.trim().length+' caracteres':typeof value;
-const newReport=()=>({ignoredFields:[],normalized:[]});
+const newReport=()=>({ignoredFields:[],normalized:[],truncated:[]});
 const note=(list,path)=>{if(list.length<MAX_REPORT&&!list.includes(path))list.push(path);};
 function plain(value,path,keys){
   if(value===null||typeof value!=='object'||Array.isArray(value)||
@@ -79,8 +83,11 @@ function text(value,path,report,max){
   }
   let clean=(list?value.map(x=>x.trim()).join('; '):value).replace(/\s+/g,' ')
     .replace(/[\u0000-\u001F\u007F-\u009F]/g,'').replace(/ {2,}/g,' ').trim().normalize('NFC');
-  // Recorte sin dejar medio par sustituto al final.
-  if(clean.length>max)clean=clean.slice(0,max-1).replace(/[\uD800-\uDBFF]$/,'').trimEnd()+'…';
+  // Recorte sin dejar medio par sustituto al final. Se anota aparte: un recorte pierde contenido.
+  if(clean.length>max){
+    clean=clean.slice(0,max-1).replace(/[\uD800-\uDBFF]$/,'').trimEnd()+'…';
+    note(report.truncated,path);
+  }
   if(!clean)fail('INVALID_TEXT',path+': texto de 1-'+max+' caracteres; llegó vacío o quedó vacío al quitar espacios y caracteres de control');
   note(report.normalized,path);
   return clean;
@@ -251,21 +258,25 @@ function build({brief,alternatives,selectedId,milestones:steps},report){
 
 // Por omisión devuelve solo el plan (la forma canónica que se guarda y se
 // aprueba). Con `notices:true` la respuesta lleva además, FUERA del contenido
-// del plan y solo si hay algo que decir, `ignoredFields` y `normalized`.
+// del plan y solo si hay algo que decir, `ignoredFields`, `normalized` y
+// `truncated` (los textos recortados por largo).
 export function draftProjectPlan(args,{notices=false}={}){
   const report=newReport();
   return tolerant(report,()=>{
     const plan=build(args,report);
     return frozen(notices?{...plan,
       ...(report.ignoredFields.length?{ignoredFields:report.ignoredFields}:{}),
-      ...(report.normalized.length?{normalized:report.normalized}:{})}:plan);
+      ...(report.normalized.length?{normalized:report.normalized}:{}),
+      ...(report.truncated.length?{truncated:report.truncated}:{})}:plan);
   });
 }
 // Avisos de tolerancia de un plan con forma de plan guardable ({brief,
 // alternatives,selectedId,milestones}); para quien lo valida por otra vía.
+// `truncated` viene solo si hubo algún recorte.
 export function planNotices(plan){
   const report=newReport();
   build({brief:{...plan.brief,schema:'zana.discovery.v1',status:'READY_FOR_PLAN'},alternatives:plan.alternatives,
     selectedId:plan.selectedId,milestones:plan.milestones},report);
-  return report;
+  const {truncated,...rest}=report;
+  return truncated.length?{...rest,truncated}:rest;
 }

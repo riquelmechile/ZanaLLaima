@@ -92,10 +92,13 @@ const rows=(db,prefix)=>db.prepare('SELECT value FROM metadata WHERE key LIKE ?'
 const put=(db,prefix,row)=>db.prepare('INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(prefix+row.id,JSON.stringify(row));
 const del=(db,prefix,id)=>db.prepare('DELETE FROM metadata WHERE key=?').run(prefix+id);
 const live=(s,now)=>Date.parse(s.expiresAt)>now;
-// Viva o en gracia: mientras sea utilizable se le siguen entregando avisos.
-const usable=(s,now)=>Date.parse(s.expiresAt)+GRACE_MS>now;
+// Una fila con ttlMs se creó o renovó con la renovación deslizante; sin él es una fila anterior (legacy).
+const hasTtl=s=>Number.isInteger(s.ttlMs)&&s.ttlMs>=60_000;
+// Viva o en gracia: mientras sea utilizable se le siguen entregando avisos. La gracia vale solo para
+// filas con ttlMs: una fila legacy ya vencida no revive (ni recibe avisos ni se renueva).
+const usable=(s,now)=>Date.parse(s.expiresAt)+(hasTtl(s)?GRACE_MS:0)>now;
 const nameOf=x=>x.name??REVIEW_EVENT;
-const ttlOf=s=>Number.isInteger(s.ttlMs)&&s.ttlMs>=60_000?Math.min(MAX_TTL_MS,s.ttlMs):LEGACY_TTL_MS;
+const ttlOf=s=>hasTtl(s)?Math.min(MAX_TTL_MS,s.ttlMs):LEGACY_TTL_MS;
 const terminal=d=>d.state==='ACCEPTED'||d.state==='FAILED';
 const held=d=>d.state==='UNDELIVERED';
 // Guarda un aviso que se quedó sin suscripción (estado UNDELIVERED, sin subId) para
@@ -112,20 +115,29 @@ function hold(db,d,clientId,now){
   const mine=rows(db,OUT).filter(x=>held(x)&&x.ownerClient===clientId).sort((a,b)=>b.queuedAt-a.queuedAt||a.id.localeCompare(b.id));
   for(const old of mine.slice(MAX_UNDELIVERED_PER_CLIENT))del(db,OUT,old.id);
 }
-// Borra una suscripción. Con keep, sus avisos sin entregar quedan guardados si al
-// cliente no le queda otra suscripción utilizable para ese nombre (las demás ya
-// tienen su propia copia); si no, se cierran.
-function dropSub(db,sub,now,keep=true){
+// Borra una suscripción. Con keep, ningún aviso suyo sin entregar se pierde: si otra suscripción
+// utilizable del mismo cliente y nombre ya tiene su copia (en camino o entregada) se cierra; si
+// ninguna la tiene (un UNDELIVERED adoptado solo lo tiene la suscripción que lo adoptó) se reasigna
+// a una de ellas, las vivas primero; y si al cliente no le queda ninguna, vuelve a quedar guardado
+// (UNDELIVERED) hasta la próxima suscripción. Sin keep no se guarda nada: se cierran, salvo que
+// `reassign` (la limpieza de suscripciones vencidas) encuentre otra suscripción que los reciba.
+function dropSub(db,sub,now,keep=true,reassign=keep){
   del(db,SUB,sub.id);
-  const covered=!keep||rows(db,SUB).some(s=>s.ownerClient===sub.ownerClient&&nameOf(s)===nameOf(sub)&&usable(s,now));
-  for(const d of rows(db,OUT))if(d.subId===sub.id&&!terminal(d)){
-    if(covered)put(db,OUT,{...d,state:'FAILED',terminalAt:now,failureReason:'SUBSCRIPTION_INACTIVE'});
+  const others=reassign?rows(db,SUB).filter(s=>s.ownerClient===sub.ownerClient&&nameOf(s)===nameOf(sub)&&usable(s,now))
+    .sort((a,b)=>live(b,now)-live(a,now)||Date.parse(b.expiresAt)-Date.parse(a.expiresAt)||a.id.localeCompare(b.id)):[];
+  const all=rows(db,OUT);
+  for(const d of all)if(d.subId===sub.id&&!terminal(d)){
+    const notice=d.notice??d.id;
+    const copied=all.some(x=>x.id!==d.id&&x.state!=='FAILED'&&(x.notice??x.id)===notice&&others.some(s=>s.id===x.subId));
+    if(copied||(!keep&&!others.length))put(db,OUT,{...d,state:'FAILED',terminalAt:now,failureReason:'SUBSCRIPTION_INACTIVE'});
+    else if(others.length)put(db,OUT,{...d,subId:others[0].id,state:'PENDING',attempts:0,nextAt:now});
     else hold(db,d,sub.ownerClient,now);
   }
 }
-// Limpieza: suscripciones pasadas de la gracia, historial viejo y avisos guardados caducados.
+// Limpieza: suscripciones que ya no son utilizables (pasadas de la gracia, o legacy vencidas),
+// historial viejo y avisos guardados caducados.
 function sweep(db,now){
-  for(const s of rows(db,SUB))if(!usable(s,now))dropSub(db,s,now,false);
+  for(const s of rows(db,SUB))if(!usable(s,now))dropSub(db,s,now,false,true);
   for(const d of rows(db,OUT)){
     if(terminal(d)?now-(d.terminalAt??0)>=HISTORY_MS:held(d)&&now-(d.queuedAt??0)>=UNDELIVERED_MS)del(db,OUT,d.id);
   }
@@ -297,8 +309,12 @@ export async function flushEvents({rw,post=safeWebhookPost,now=()=>Date.now(),li
       const fresh=rows(db,SUB).find(s=>s.id===sub.id);
       if(accepted){
         put(db,OUT,{...current,state:'ACCEPTED',lastStatus:status,terminalAt:t});
-        // Renovación deslizante: una entrega aceptada prueba que el monitor sigue ahí.
-        if(fresh&&t+ttlOf(fresh)>Date.parse(fresh.expiresAt))put(db,SUB,{...fresh,expiresAt:iso(t+ttlOf(fresh))});
+        // Renovación deslizante: una entrega aceptada prueba que el monitor sigue ahí. Una fila legacy
+        // (sin ttlMs) todavía viva queda desde aquí con su ttlMs (7 días); una legacy ya vencida no se renueva.
+        if(fresh&&(hasTtl(fresh)||live(fresh,t))){
+          const ttl=ttlOf(fresh),until=Math.max(Date.parse(fresh.expiresAt),t+ttl);
+          if(!hasTtl(fresh)||until>Date.parse(fresh.expiresAt))put(db,SUB,{...fresh,ttlMs:ttl,expiresAt:iso(until)});
+        }
       }
       // 410: el anfitrión dio de baja ese callback. Se borra la suscripción y el aviso
       // queda guardado para la próxima, salvo que otra suscripción ya lo reciba.

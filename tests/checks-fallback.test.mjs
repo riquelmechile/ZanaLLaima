@@ -219,14 +219,15 @@ test('waitSeconds respeta el tope de 40 s y el deadline de la tool menos su marg
       assert.equal(status.partial,undefined,'la espera deja tiempo para las lecturas finales');
       assert.equal(status.branchHead,sha('a'));
     }
-    // Si el reloj se pasa del deadline durante la espera, responde parcial en vez de colgarse.
+    // Si el reloj se pasa del deadline durante la espera, responde parcial en vez de colgarse:
+    // el último PENDING leído (no UNKNOWN), con lo que no alcanzó a leer en `partial`.
     const late=waitHarness(f,{toolDeadlineMs:45_000,onSleep:()=>60_000});
     const cut=await late.checks.status(checkId,{waitSeconds:30});
-    assert.equal(cut.state,'UNKNOWN');
+    assert.equal(cut.state,'PENDING');
     assert.deepEqual(late.sleeps,[5000]);
     assert.deepEqual(cut.partial,['check-runs','branch-head']);
     assert.equal(cut.headMovedReason,'branch head read exceeded the tool deadline');
-    assert.equal(cut.next,undefined);
+    assert.match(cut.next,/waitSeconds: 30/);
   }finally{await f.cleanup();}
 });
 

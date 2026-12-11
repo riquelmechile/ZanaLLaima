@@ -26,8 +26,11 @@ export function pendingWork(db,{clientId,mission=null,now=Date.now(),eventNamesM
   if(mission){
     const remote=db.prepare('SELECT repo,branch,code_units FROM remote_missions WHERE mission_id=?').get(mission.id);
     const clients=db.prepare('SELECT DISTINCT client_id FROM remote_activity WHERE mission_id=? AND client_id IS NOT NULL').all(mission.id).map(r=>r.client_id);
-    // La misión del slot, si es de este cliente o no se puede saber (actividad podada o misión sin registro remoto).
-    if(!clients.length||clients.includes(clientId)){
+    // Sin actividad con cliente (podada, o misión sin registro remoto) no se puede determinar de quién es
+    // la misión del slot: se avisa solo que el slot está ocupado, sin veredicto, PR, repo, rama ni estado.
+    if(!clients.length)items.push({kind:'MISSION_ACTIVE',missionId:mission.id});
+    // La misión del slot, si es de este cliente.
+    else if(clients.includes(clientId)){
       const status=mission.status||'ACTIVE',code=codeUnits(remote);
       const last=db.prepare('SELECT state,verdict,pr_number FROM review_tickets WHERE mission_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1').get(mission.id);
       // 2. La revisión terminó y nadie retomó: sin unidad de código corriendo ni por correr.
@@ -58,7 +61,8 @@ const HINTS={
   REVIEW_DONE:i=>i.verdict==='APPROVE'
     ?'Revisión aprobada: zana_merge({missionId:"'+i.missionId+'"}) si el usuario o el plan aprobado lo autoriza.'
     :'La revisión pidió cambios: zana_correction_start, corrige y pide un ticket nuevo con zana_review_request.',
-  MISSION_ACTIVE:i=>i.status==='ACTIVE'
+  // Sin status: no se pudo determinar de quién es la misión; el hint es el mismo de una misión activa.
+  MISSION_ACTIVE:i=>i.status===undefined||i.status==='ACTIVE'
     ?'Hay una misión en el slot: zana_mission_status; desde una conversación nueva, antes zana_mission_adopt.'
     :'La misión del slot está '+i.status+': zana_mission_archive libera el slot.',
   MILESTONE_READY:i=>'Hito listo: zana_mission_init con milestone {id:"'+i.milestoneId+'"} en '+i.repo+'.',

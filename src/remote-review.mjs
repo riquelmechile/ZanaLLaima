@@ -7,7 +7,7 @@
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {canonicalJson} from './actor-assertion.mjs';
 import {missionPull} from './github-delivery.mjs';
-import {recordActivity,sessionRow,sessionWrote,sessionIsWriter,sessionIsPureReviewer,nowIso,writeAudit,missionClients,remoteMission} from './remote-state.mjs';
+import {recordActivity,sessionRow,sessionWrote,sessionIsWriter,sessionIsPureReviewer,nowIso,writeAudit,missionClients,remoteMission,rememberPriorClaim} from './remote-state.mjs';
 import {UNTESTED_REASON} from './checks.mjs';
 import {budgetOf} from './budget.mjs';
 import {redactText,envSecrets} from './redact.mjs';
@@ -36,6 +36,13 @@ export const CLAIM_PROCEDURE='1) Lee TODAS las páginas del diff con zana_review
   '2) Aplica los 4 lentes (risk, readability, reliability, resilience) con la skill zana-4r: es una sola skill, no cargues otras. '+
   '3) UNA llamada zana_review_finalize con ticket, execution (lo que de verdad ocurrió) y lenses[4], cada uno {lens,findings,evidence}. '+
   'No corrijas código ni inventes evidencia.';
+// `procedure` de la respuesta del claim: el procedimiento y, si la liberación por inactividad está
+// activa (ZANA_REVIEW_CLAIM_IDLE_MINUTES > 0), el plazo que tiene la revisora entre tools de revisión.
+export const claimProcedure=idleMinutes=>CLAIM_PROCEDURE+(idleMinutes>0?' Si pasan '+idleMinutes+
+  ' min sin llamar tools de revisión (claim, diff, finalize), el ticket se libera: hay que reclamarlo otra vez y releer el diff.':'');
+// Borra el contador de avisos de un ticket que ya no los necesita (reemplazado por un request nuevo,
+// STALE_SHA, ABANDONED, EXPIRED o FINALIZED). Dentro de la transacción que cambia el ticket.
+export const clearReminders=(db,ticketId)=>db.prepare('DELETE FROM metadata WHERE key=?').run(REMIND_KEY+ticketId);
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const B32='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 export function ticketCode(bytes=randomBytes(16)){
@@ -44,6 +51,8 @@ export function ticketCode(bytes=randomBytes(16)){
 }
 export class ReviewError extends Error{constructor(code,message){super(code+': '+message);this.code=code;}}
 const fail=(code,message)=>{throw new ReviewError(code,message);};
+// Espera máxima de checks sobre un SHA sin ningún check run antes de responder CHECKS_STALLED.
+const STALL_MS=600_000;
 // El motivo de un veredicto que no es SUCCESS (por ejemplo, solo checks saltados).
 const why=verdict=>verdict.untested?' ('+UNTESTED_REASON+')':'';
 
@@ -187,6 +196,15 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
   ensureAuthorUnit=null}){
   const {exclusive}=makeExclusive();
   const pageCache=new Map();
+  // Lo que checks.start dijo al registrar un check (nota, fallback REPO_CI): request() lo repite en cada
+  // CHECKS_PENDING de ese checkId. Solo en memoria y acotado; tras un reinicio queda missing/runs.
+  const startInfo=new Map();
+  const rememberStart=started=>{
+    const info={...(started.note?{note:started.note}:{}),...(started.fallback?{fallback:started.fallback}:{})};
+    if(startInfo.size>=200)startInfo.delete(startInfo.keys().next().value);
+    startInfo.set(started.checkId,info);
+    return info;
+  };
   // Un ticket se nombra por su código ZR- (la conversación revisora manual) o
   // por su id (la ejecución que despertó con el aviso). El id no es una
   // credencial: cada tool comprueba después la sesión que lo usa.
@@ -246,8 +264,9 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
     // (claim, diff, lente y finalize la renuevan) y, si la sesión sigue llamando otras tools, su last_seen_at.
     // El ticket vuelve a OPEN sin gastar ronda y cualquier sesión revisora válida lo reclama: se borran las
     // páginas leídas y los lentes de ese claim. reviewer_session y claimed_at quedan como "último claim"
-    // hasta el próximo: la sesión liberada sigue en solo lectura sobre la misión (sessionReviews) y un
-    // monitor no pierde su claim previo (reviewerMonitorStatus). No se libera con un lente bloqueante
+    // hasta el próximo, que los pisa: por eso el claim liberado se anota aparte (rememberPriorClaim), y así
+    // la sesión liberada sigue en solo lectura sobre la misión (sessionReviews) y un monitor no pierde su
+    // claim previo (reviewerMonitorStatus) aunque otra sesión tome el ticket. No se libera con un lente bloqueante
     // enviado (esperar no lava un BLOCKER/CRITICAL: sigue el camino de siempre, ABANDONED al vencer el
     // claim), con la misión inactiva ni con los avisos agotados.
     if(config.reviewClaimIdleMinutes>0){
@@ -259,6 +278,7 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
         if(n>=MAX_REMINDERS||!activeMission(t.mission_id)||hasBlocking(db,t.ticket_id))continue;
         db.prepare("UPDATE review_tickets SET state='OPEN',expires_at=MAX(expires_at,?),updated_at=? WHERE ticket_id=?")
           .run(extended,at,t.ticket_id);
+        rememberPriorClaim(db,t.reviewer_session,{ticketId:t.ticket_id,missionId:t.mission_id,claimedAt:t.claimed_at});
         db.prepare('UPDATE review_diff_pages SET read_at=NULL WHERE ticket_id=?').run(t.ticket_id);
         db.prepare('DELETE FROM review_receipts WHERE review_id=?').run(t.ticket_id);
         setReminders(db,t.ticket_id,n+1);
@@ -291,8 +311,11 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
       queued+=queueSafe(db,'review_expired_event',{clientId:t.author_client,ticketId:t.ticket_id,
         name:'zana.review.done',data:{ticketId:t.ticket_id,verdict:'EXPIRED'}});
     }
-    // Los contadores de tickets que ya no están vivos no se guardan.
-    if(expired)db.prepare("DELETE FROM metadata WHERE key LIKE '"+REMIND_KEY+"%' AND substr(key,"+(REMIND_KEY.length+1)+") NOT IN (SELECT ticket_id FROM review_tickets WHERE "+LIVE+')').run();
+    // Los contadores solo sirven a tickets OPEN o CLAIMED: el de cualquier otro (vencido aquí, reemplazado
+    // por un request nuevo, STALE_SHA, ABANDONED, FINALIZED o ya borrado) se limpia en cada barrido.
+    // Rango por prefijo (usa la clave primaria): ';' es el carácter que sigue a ':'.
+    db.prepare('DELETE FROM metadata WHERE key>=? AND key<? AND substr(key,'+(REMIND_KEY.length+1)+
+      ") NOT IN (SELECT ticket_id FROM review_tickets WHERE state IN ('OPEN','CLAIMED'))").run(REMIND_KEY,REMIND_KEY.slice(0,-1)+';');
     // Encolar en la transacción actual; entregar al salir de ella, sin bloquear la tool.
     if(queued&&events)queueMicrotask(()=>{void events.flush().catch(error=>console.error('REVIEW_EXPIRED_EVENT_FLUSH_FAILED',error?.code??'UNKNOWN'));});
     return {expired,queued,released,reminded};
@@ -397,12 +420,16 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
       // Vía rápida: el servidor inicia los checks del head (checks.start, sin duplicar su lógica)
       // y los espera un rato. Sin verde no hay ticket, y esa respuesta no gasta ronda de revisión.
       const again='vuelve a llamar zana_review_request';
-      let checkId=await remoteRead(db=>db.prepare('SELECT check_id FROM remote_checks WHERE mission_id=? AND sha=? ORDER BY created_at DESC,rowid DESC LIMIT 1')
-        .get(missionId,sha)?.check_id??null);
+      // El check más reciente de este SHA y desde cuándo se esperan checks sobre él (el primero registrado).
+      const known=await remoteRead(db=>({
+        checkId:db.prepare('SELECT check_id FROM remote_checks WHERE mission_id=? AND sha=? ORDER BY created_at DESC,rowid DESC LIMIT 1').get(missionId,sha)?.check_id??null,
+        since:db.prepare('SELECT MIN(created_at) t FROM remote_checks WHERE mission_id=? AND sha=?').get(missionId,sha)?.t??null}));
+      let checkId=known.checkId;
       if(verdict.state==='PENDING'&&!checkId){
         const started=await checks.start(missionId,session);
+        const info=rememberStart(started);
         // La rama se movió entre leer el PR y despachar: los checks corren sobre el head nuevo.
-        if(started.sha!==sha)return {ticket:null,state:'CHECKS_PENDING',checkId:started.checkId,sha:started.sha,retryAfterSeconds:20,hint:again};
+        if(started.sha!==sha)return {ticket:null,state:'CHECKS_PENDING',checkId:started.checkId,sha:started.sha,retryAfterSeconds:20,...info,hint:again};
         checkId=started.checkId;
       }
       // Sondeo cada 5 s, hasta 30 s y nunca más allá del deadline de la tool menos un margen para medir y emitir.
@@ -411,8 +438,27 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
         await pollSleep(5_000);
         verdict=await checks.verdict(ctx.repo,sha);
       }
-      if(verdict.state==='PENDING')return {ticket:null,state:'CHECKS_PENDING',checkId,sha,retryAfterSeconds:20,
-        ...(verdict.untested?{note:UNTESTED_REASON}:{}),hint:again};
+      if(verdict.state==='PENDING'){
+        const missing=verdict.missing??[];
+        // Sin salida: hace más de STALL_MS que se esperan checks sobre este SHA y sigue sin ningún check run
+        // (o solo falta el check requerido) y nada corriendo. Reintentar no cambia nada: hay que avisar. No
+        // gasta ronda ni queda pegado: si después aparece un check, la próxima llamada sigue normal.
+        if(known.since&&pollNow()-Date.parse(known.since)>STALL_MS){
+          let idle=false;
+          try{
+            const exact=(await github.checkRuns(ctx.repo,sha)).filter(r=>!r.head_sha||r.head_sha===sha);
+            idle=(exact.length===0||missing.length>0)&&!exact.some(r=>r.status!=='completed')&&
+              !(await github.workflowRuns(ctx.repo,sha)).some(r=>r.head_sha===sha&&r.status!=='completed');
+          }catch{idle=false;}
+          if(idle)return {ticket:null,state:'CHECKS_STALLED',checkId,sha,missing,
+            hint:'ningún check corrió sobre este SHA: el repo necesita un workflow que corra en pull_request o en zana/**'+
+              (missing.length?', o falta el check requerido '+missing.join(', '):'')+'; avisa al usuario, no sigas reintentando'};
+        }
+        const info=startInfo.get(checkId)??{};
+        const note=verdict.untested?UNTESTED_REASON:info.note;
+        return {ticket:null,state:'CHECKS_PENDING',checkId,sha,retryAfterSeconds:20,runs:verdict.runs.length,
+          ...(missing.length?{missing}:{}),...(info.fallback?{fallback:info.fallback}:{}),...(note?{note}:{}),hint:again};
+      }
       if(verdict.state!=='SUCCESS'){
         // logTail de los jobs fallidos, tal como lo entrega checks.status; sin checkId, solo nombre y URL.
         const failures=checkId?(await checks.status(checkId)).failures:
@@ -476,7 +522,12 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
       const ensured=ensureAuthorUnit?await ensureAuthorUnit(session,missionId,{tool:'zana_review_request',start:false}):null;
       // Superseding tickets and publishing a review are serialized per mission,
       // so a finalize never publishes for a ticket replaced meanwhile.
-      await exclusive(missionLock(missionId),()=>transact((mission,txc)=>{
+      await exclusive(missionLock(missionId),async()=>{
+        // El head pudo moverse desde el veredicto de checks (otra escritura de la autora): se relee la rama
+        // justo antes de completar la unidad y emitir, para no dar por verde ni revisar un SHA que ya no es el head.
+        const head=await github.branchHead(ctx.repo,ctx.branch);
+        if(head!==sha)reject('HEAD_MOVED','el head pasó de '+sha.slice(0,7)+' a '+String(head).slice(0,7)+'; vuelve a llamar zana_review_request');
+        return transact((mission,txc)=>{
         const db=txc.db;
         if(!mission||mission.id!==missionId)fail('MISSION_NOT_ACTIVE','mission '+missionId+' is not the active mission');
         // Orden W3: la unidad de código queda completa (checks verdes sobre el head) antes del ticket.
@@ -509,9 +560,11 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
         if(roundsUsedIn(db,mission)>=cap)fail('REVIEW_ROUNDS_EXHAUSTED','mission used its '+cap+' review rounds');
         // One live ticket per mission: older ones become STALE_SHA (other SHA) or ABANDONED (same SHA).
         superseded=db.prepare('SELECT ticket_id,sha FROM review_tickets WHERE mission_id=? AND '+LIVE).all(missionId);
-        for(const old of superseded)
+        for(const old of superseded){
           db.prepare('UPDATE review_tickets SET state=?,updated_at=? WHERE ticket_id=?')
             .run(old.sha===sha?'ABANDONED':'STALE_SHA',nowIso(),old.ticket_id);
+          clearReminders(db,old.ticket_id);
+        }
         recordActivity(db,{sessionId:session.sessionId,clientId:session.clientId,missionId,kind:'REVIEW_REQUEST',tool:'zana_review_request'});
         db.prepare('INSERT INTO review_tickets(ticket_id,code_hash,mission_id,repo,pr_number,sha,author_session,author_client,created_at,expires_at,state,updated_at,line_budget) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
           .run(ticketId,hash(code),missionId,ctx.repo,pull.number,sha,session.sessionId,session.clientId??null,
@@ -521,7 +574,7 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
         // Aviso al monitor del mismo cliente, si está suscrito. Un fallo aquí no frena el ticket.
         try{eventsQueued=events?.queue(db,{clientId:session.clientId,ticketId})??0;}catch{eventsQueued=0;}
         return mission;
-      }));
+      });});
       if(eventsQueued)void events.flush();
       return {ticket:code,missionId,repo:ctx.repo,pullNumber:pull.number,sha,expiresAt,lineBudget:budget,diffBytes,
         ...(correction?{correction}:{}),
@@ -541,11 +594,14 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
           " AND mission_id IN (SELECT id FROM active_mission WHERE slot=1 AND lifecycle='ACTIVE') ORDER BY claimed_at LIMIT 1")
           .get(session.sessionId):ticketBy(db,code);
         const own=t=>t?.state==='CLAIMED'&&t.reviewer_session===session.sessionId;
+        // La review FINALIZED anterior de la misma misión (regla de convergencia de zana-4r): su SHA y veredicto.
+        const prior=t=>db.prepare("SELECT sha,verdict FROM review_tickets WHERE mission_id=? AND state='FINALIZED' AND ticket_id<>? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+          .get(t.mission_id,t.ticket_id)??null;
         touch(db,held(),session);
         expire(db);
         // Claim repetido de la MISMA sesión: la misma respuesta con already:true, no un error.
         const mine=held();
-        if(own(mine))return {ticket:mine,already:true,round:roundOf(db,mine.mission_id)};
+        if(own(mine))return {ticket:mine,already:true,round:roundOf(db,mine.mission_id),previous:prior(mine)};
         // Sin código: la ejecución que despertó con el aviso. Solo ve tickets
         // de su propio cliente OAuth; para cualquier otro, ese ticket no existe.
         const t=code===undefined?db.prepare("SELECT * FROM review_tickets WHERE state='OPEN' AND author_client=? AND author_session<>? ORDER BY created_at LIMIT 1")
@@ -571,9 +627,13 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
         // fue autora de ninguna misión/ticket, no arrastra contexto autoral.
         if(Date.parse(me.created_at)<=Date.parse(t.created_at)&&!sessionIsPureReviewer(db,session.sessionId))
           return {error:['SESSION_PREDATES_TICKET','this session was created before the ticket; '+NEW_REVIEWER]};
+        // Este claim pisa reviewer_session: si el ticket venía de un claim liberado de OTRA sesión, esa
+        // sesión queda anotada (expire ya lo hizo al liberar; aquí cubre un ticket liberado por otra vía).
+        if(t.reviewer_session&&t.reviewer_session!==session.sessionId)
+          rememberPriorClaim(db,t.reviewer_session,{ticketId:t.ticket_id,missionId:t.mission_id,claimedAt:t.claimed_at});
         db.prepare("UPDATE review_tickets SET state='CLAIMED',reviewer_session=?,claimed_at=?,updated_at=? WHERE ticket_id=?")
           .run(session.sessionId,nowIso(),nowIso(),t.ticket_id);
-        return {ticket:t,round:roundOf(db,t.mission_id)};
+        return {ticket:t,round:roundOf(db,t.mission_id),previous:prior(t)};
       });
       if(claimed.error)fail(...claimed.error);
       if(claimed.none)return {claimed:false,reason:'NO_PENDING_REVIEW',hint:'no hay tickets abiertos; termina sin inventar trabajo'};
@@ -600,9 +660,11 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
         submitted:lensRows(db,t.ticket_id).map(l=>l.lens)})):null;
       return {ticket:code!==undefined&&CODE.test(code)?code:t.ticket_id,ticketId:t.ticket_id,state:'CLAIMED',...(progress?{already:true,progress}:{}),
         missionId:t.mission_id,repo:t.repo,pullNumber:t.pr_number,sha:t.sha,base:ctx.base,baseSha,round:claimed.round,
+        // Solo si la misión ya tuvo una review finalizada: contra ese commit se compara desde la ronda 2.
+        ...(claimed.previous?{previousSha:claimed.previous.sha,previousVerdict:claimed.previous.verdict}:{}),
         spec:{objective:ctx.objective,units:ctx.units},diffManifest:manifest,diffBytes,lineBudget:budget,
         ...(manifestError?{diffManifestError:manifestError+'; zana_review_diff retries'}:{}),checks:verdict,
-        lenses:LENSES,skill:'zana-4r',procedure:CLAIM_PROCEDURE};
+        lenses:LENSES,skill:'zana-4r',procedure:claimProcedure(config.reviewClaimIdleMinutes)};
     },
     // Con `page`, una página. Con `pages` (lista, sin `page`), varias páginas chicas en una llamada:
     // en orden, las que caben en DIFF_PAGE_BYTES (siempre la primera); el resto vuelve en `deferred`.
@@ -623,6 +685,13 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
         take.push(list[k]);
       }
       const remaining=await remoteWrite(db=>{
+        // El claim pudo liberarse, o tomarlo otra sesión, mientras se leía el diff de GitHub: las páginas
+        // se marcan leídas (y se entregan) solo si esta sesión sigue teniendo el ticket CLAIMED.
+        if(!db.prepare("SELECT 1 FROM review_tickets WHERE ticket_id=? AND state='CLAIMED' AND reviewer_session=?").get(t.ticket_id,session.sessionId)){
+          const now=ticketBy(db,code);
+          if(now.state!=='CLAIMED')notClaimed(now);
+          fail('NOT_REVIEWER','only the session that claimed the ticket may read its diff');
+        }
         for(const n of take)db.prepare('UPDATE review_diff_pages SET read_at=COALESCE(read_at,?) WHERE ticket_id=? AND page=?').run(nowIso(),t.ticket_id,n);
         return db.prepare('SELECT page FROM review_diff_pages WHERE ticket_id=? AND read_at IS NULL ORDER BY page').all(t.ticket_id).map(r=>r.page);
       });
@@ -690,7 +759,10 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
         const pull=await github.pull(t.repo,t.pr_number);
         const head=String(pull?.head?.sha??'');
         if(head!==t.sha&&t.github_review_id===null){
-          await remoteWrite(db=>db.prepare("UPDATE review_tickets SET state='STALE_SHA',updated_at=? WHERE ticket_id=?").run(nowIso(),t.ticket_id));
+          await remoteWrite(db=>{
+            db.prepare("UPDATE review_tickets SET state='STALE_SHA',updated_at=? WHERE ticket_id=?").run(nowIso(),t.ticket_id);
+            clearReminders(db,t.ticket_id);
+          });
           return {ticket:code,state:'STALE_SHA',published:false,ticketSha:t.sha,headSha:head,
             note:'The pull request head changed; nothing was published. Ask the author for a new ticket.'};
         }
@@ -758,7 +830,7 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
           }
           if(changed)db.prepare('INSERT OR IGNORE INTO review_archive(mission_id,review_id,content,created_at) VALUES(?,?,?,?)')
             .run(t.mission_id,t.ticket_id,JSON.stringify(archived),nowIso());
-          db.prepare('DELETE FROM metadata WHERE key=?').run(REMIND_KEY+t.ticket_id);
+          clearReminders(db,t.ticket_id);
           return changed;
         });
         if(!done)return inconsistent(['review','zana/4r']);
@@ -807,6 +879,7 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
         // A review already on GitHub is a fact: abandoning would hide it.
         if(t.github_review_id!==null)fail('TICKET_TERMINAL','ticket already published GitHub review '+t.github_review_id);
         db.prepare("UPDATE review_tickets SET state='ABANDONED',operator_released=1,updated_at=? WHERE ticket_id=?").run(nowIso(),ticketId);
+        clearReminders(db,ticketId);
         writeAudit(db,{caller,tool:'remote-ticket-abandon',missionId:t.mission_id,outcome:'ABANDONED',
           args:{ticketId},detail:{previousState:t.state,sha:t.sha,released:true},category:'operator'});
         return {ticketId,previousState:t.state,state:'ABANDONED',released:true};

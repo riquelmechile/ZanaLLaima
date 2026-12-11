@@ -69,7 +69,9 @@ export const REMOTE_INSTRUCTIONS=[
 // misión por la política de github-policy.mjs. openWorldHint: false en las
 // tools que solo tocan el estado propio de ZanaLLaima.
 export const DESTRUCTIVE_TOOLS=Object.freeze(new Set(['zana_merge','zana_mission_cancel','zana_project_run_cancel',
-  'zana_budget_extend','zana_bootstrap_execute','zana_bootstrap_reconcile','zana_github_request','zana_panel_decide']));
+  'zana_budget_extend','zana_bootstrap_execute','zana_bootstrap_reconcile','zana_github_request','zana_panel_decide',
+  // Reemplaza la protección de la rama default y da permisos a la revisora; habilita merges sin preguntar en la corrida.
+  'zana_bootstrap_setup','zana_project_run_start']));
 const CLOSED_WORLD_TOOLS=new Set(['zana_profile','zana_capability_status','zana_mission_status','zana_next_batch',
   'zana_start_batch','zana_unit_heartbeat','zana_recover_expired','zana_unit_retry','zana_session_rebind',
   'zana_mission_history','zana_session_status','zana_skill_list','zana_skill_load','zana_memory_context',
@@ -320,6 +322,13 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
     return result;
   }
 
+  // Cliente OAuth que creó la misión (remote_sessions se poda: la actividad conserva client_id).
+  const creatorClient=(db,rm)=>rm?db.prepare('SELECT client_id FROM remote_sessions WHERE session_id=?').get(rm.createdSession)?.client_id
+    ??db.prepare('SELECT client_id FROM remote_activity WHERE mission_id=? AND session_id=? AND client_id IS NOT NULL ORDER BY seq LIMIT 1')
+      .get(rm.missionId,rm.createdSession)?.client_id??null:null;
+  const sameClientAsCreator=(db,rm,session)=>{const creator=creatorClient(db,rm);return Boolean(creator&&session.clientId&&creator===session.clientId);};
+  // Autora de una misión (también ya archivada): la creó, tuvo una de sus unidades, la adoptó o es del mismo cliente OAuth creador.
+  const authorOf=(db,id,session)=>sessionIsMissionAuthor(db,session.sessionId,id)||sameClientAsCreator(db,remoteMission(db,id),session);
   // ── Vía rápida (0.11): el servidor maneja la unidad de código de la sesión autora ──
   const noMission=()=>({mission:null,hint:'No hay misión activa: zana_mission_init crea una'});
   const fastNext=id=>'Escribe en zana/'+id+' con zana_ds_github (pasa missionId), abre el PR hacia la base y llama zana_review_request. '+
@@ -344,7 +353,10 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
     const view=u=>({id:u.id,status:'RUNNING',expiresAt:u.run.expiresAt});
     const expiry=u=>Date.parse(u.run?.expiresAt)||0;
     const adopt=db.prepare("SELECT session_id FROM remote_activity WHERE mission_id=? AND kind='MISSION_ADOPT' ORDER BY seq DESC LIMIT 1").get(mission.id);
-    const author=explicit||(adopt?adopt.session_id:rm.createdSession)===session.sessionId;
+    // explicit (zana_correction_start): además de la autora vigente vale la creadora o una sesión del mismo
+    // cliente OAuth que creó la misión; nunca otro cliente.
+    const author=(adopt?adopt.session_id:rm.createdSession)===session.sessionId||
+      (explicit&&(rm.createdSession===session.sessionId||sameClientAsCreator(db,rm,session)));
     const code=mission.units.filter(u=>rm.codeUnits.includes(u.id));
     const running=code.filter(u=>u.status==='RUNNING');
     const mine=running.filter(u=>u.run?.sessionId===session.sessionId);
@@ -402,31 +414,59 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
       db.prepare('SELECT MAX(updated_at) t FROM review_tickets WHERE mission_id=?').get(id).t,
       db.prepare("SELECT MAX(at) t FROM remote_audit WHERE mission_id=? AND category IN ('merge','review')").get(id).t]
       .filter(Boolean).sort().at(-1);
-    const liveTicket=Boolean(db.prepare("SELECT 1 FROM review_tickets WHERE mission_id=? AND ((state='OPEN' AND expires_at>?) OR (state IN ('CLAIMED','FINALIZING') AND claimed_at>?)) LIMIT 1")
-      .get(id,new Date(now).toISOString(),new Date(now-config.claimTtlMinutes*60_000).toISOString()));
+    const live=db.prepare("SELECT state FROM review_tickets WHERE mission_id=? AND ((state='OPEN' AND expires_at>?) OR (state IN ('CLAIMED','FINALIZING') AND claimed_at>?)) ORDER BY created_at DESC,rowid DESC LIMIT 1")
+      .get(id,new Date(now).toISOString(),new Date(now-config.claimTtlMinutes*60_000).toISOString());
+    const liveTicket=Boolean(live);
     const merged=Boolean(db.prepare("SELECT 1 FROM remote_audit WHERE mission_id=? AND tool='zana_merge.result' AND outcome='MERGED' LIMIT 1").get(id));
+    // Último ticket FINALIZED con APPROVE: trabajo entregado que solo espera el merge.
+    const last=db.prepare('SELECT state,verdict FROM review_tickets WHERE mission_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1').get(id);
+    const approved=last?.state==='FINALIZED'&&last.verdict==='APPROVE';
+    const review=live?live.state:last?.state==='FINALIZED'?last.verdict+(approved&&!merged?' sin fusionar':''):null;
     // La misión de la corrida de otro cliente no se estaciona desde aquí (regla RUN_OTHER_CLIENT de dispatch).
     const pid=missionProject(db,id),run=pid?loadRun(db,pid):null;
     return {id,status:mission.status||'ACTIVE',remote:Boolean(rm),repo:rm?.repo??'modo local',branch:rm?.branch??null,
-      lastActivity,liveTicket,merged,foreignRun:Boolean(run&&run.ownerClient!==session.clientId)};
+      lastActivity,liveTicket,merged,approved,review,sameClient:sameClientAsCreator(db,rm,session),
+      foreignRun:Boolean(run&&run.ownerClient!==session.clientId)};
   }
-  // zana_mission_init con el slot ocupado: una misión terminal (CLOSED/CANCELLED) se archiva sola; una ya
-  // mergeada, o sin actividad hace ZANA_MISSION_IDLE_PARK_HOURS y sin ticket de revisión vigente, se cancela
-  // con la lógica de zana_mission_cancel (libera el hito de su corrida) y se archiva. Una activa y reciente
-  // se queda: el transact del init responde MISSION_ACTIVE.
+  const slotBusy=(slot,openPull=null)=>'MISSION_ACTIVE: '+slot.id+' en '+slot.repo+', última actividad '+slot.lastActivity+
+    (openPull?', PR #'+openPull+' abierto':'')+(slot.review?', revisión '+slot.review:'')+
+    '; adóptala con zana_mission_adopt para terminarla o pídele al usuario cancelarla con zana_mission_cancel';
+  // zana_mission_init con el slot ocupado, paso 1 (antes de validar la corrida): una misión terminal
+  // (CLOSED/CANCELLED) se archiva sola y una ya mergeada se cancela con la lógica de zana_mission_cancel
+  // (libera el hito de su corrida) y se archiva. Devuelve la misión sin actividad hace
+  // ZANA_MISSION_IDLE_PARK_HOURS, candidata a estacionar en el paso 2 (parkIdle), o null. Una activa y
+  // reciente se queda: el transact del init responde MISSION_ACTIVE.
   async function freeSlot(session){
     const slot=await rr((db,mission)=>mission?slotInfo(db,mission,session):null);
     if(!slot)return null;
     const terminal=['CLOSED','CANCELLED'].includes(slot.status);
-    const idle=config.missionIdleParkHours>0&&!slot.liveTicket&&
-      Date.now()-Date.parse(slot.lastActivity)>=config.missionIdleParkHours*3_600_000;
-    if(!terminal&&!(slot.status==='ACTIVE'&&slot.remote&&!slot.foreignRun&&(slot.merged||idle)))return null;
-    const reason=terminal?'TERMINAL':slot.merged?'ALREADY_MERGED':'AUTO_PARKED_IDLE';
-    if(!terminal)await ops.zana_mission_cancel({expectedMissionId:slot.id},session);
+    const active=slot.status==='ACTIVE'&&slot.remote;
+    if(terminal||(active&&!slot.foreignRun&&slot.merged)){
+      const reason=terminal?'TERMINAL':'ALREADY_MERGED';
+      if(!terminal)await ops.zana_mission_cancel({expectedMissionId:slot.id},session);
+      await operations.archive();
+      await audit({caller:session,tool:'zana_mission_init.slot',missionId:slot.id,outcome:reason,category:'write',
+        detail:{reason,repo:slot.repo,branch:slot.branch,lastActivity:slot.lastActivity}});
+      return null;
+    }
+    return active&&config.missionIdleParkHours>0&&
+      Date.now()-Date.parse(slot.lastActivity)>=config.missionIdleParkHours*3_600_000?slot:null;
+  }
+  // Paso 2, con las validaciones del init nuevo ya pasadas: la misión ociosa se estaciona solo si no pierde
+  // trabajo entregado (sin ticket de revisión vigente, sin APPROVE sin fusionar y sin PR abierto de su rama
+  // según GitHub; si esa consulta falla, no se estaciona) y si la creó el mismo cliente OAuth que llama. Si
+  // no, MISSION_ACTIVE con lo que tiene pendiente. mark.parked queda puesto apenas la misión se canceló.
+  async function parkIdle(slot,session,mark){
+    let openPull=null,blocked=slot.foreignRun||!slot.sameClient||slot.liveTicket||slot.approved;
+    if(!blocked)try{
+      openPull=(await github.openPullsFor(slot.repo,slot.branch)).find(p=>p?.head?.ref===slot.branch)?.number??null;
+    }catch{blocked=true;}
+    if(blocked||openPull)throw new Error(slotBusy(slot,openPull));
+    await ops.zana_mission_cancel({expectedMissionId:slot.id},session);
+    mark.parked={missionId:slot.id,repo:slot.repo,branch:slot.branch};
     await operations.archive();
-    await audit({caller:session,tool:'zana_mission_init.slot',missionId:slot.id,outcome:reason,category:'write',
-      detail:{reason,repo:slot.repo,branch:slot.branch,lastActivity:slot.lastActivity}});
-    return reason==='AUTO_PARKED_IDLE'?{missionId:slot.id,repo:slot.repo,branch:slot.branch}:null;
+    await audit({caller:session,tool:'zana_mission_init.slot',missionId:slot.id,outcome:'AUTO_PARKED_IDLE',category:'write',
+      detail:{reason:'AUTO_PARKED_IDLE',repo:slot.repo,branch:slot.branch,lastActivity:slot.lastActivity}});
   }
 
   // The project of the active mission; one without it (created in 0.6.0 or
@@ -587,12 +627,21 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
   async function closeAfterMerge(id,session,given,merged){
     let closed=false,archived=false,memory;
     try{
-      const state=await rr((db,mission)=>({status:mission?.id===id?(mission.status||'ACTIVE'):null,
-        archived:Boolean(db.prepare('SELECT 1 FROM mission_archive WHERE mission_id=?').get(id))}));
+      const state=await rr((db,mission)=>{
+        const row=db.prepare('SELECT snapshot FROM mission_archive WHERE mission_id=?').get(id);
+        let archivedStatus=null;
+        if(row)try{archivedStatus=JSON.parse(row.snapshot).status??'ACTIVE';}catch{archivedStatus='UNKNOWN';}
+        return {status:mission?.id===id?(mission.status||'ACTIVE'):null,archived:Boolean(row),archivedStatus};
+      });
+      // Estacionada o cancelada antes del merge: el PR quedó fusionado, pero no hubo cierre ni resumen. Se dice tal cual.
+      const cancelled='MISSION_CANCELLED: la misión '+id+' estaba cancelada o estacionada cuando se fusionó su PR: no se cerró ni se guardó resumen; '+
+        'guarda lo importante con zana_memory_save desde la próxima misión del repositorio';
       if(state.status===null){
         if(!state.archived)throw new Error('MISSION_NOT_ACTIVE: la misión '+id+' no es la misión activa; nada que cerrar');
+        if(state.archivedStatus!=='CLOSED')return {closed:false,archived:true,autoClose:{ok:false,reason:cancelled}};
         return {closed:true,archived:true};
       }
+      if(state.status==='CANCELLED')return {closed:false,archived:false,autoClose:{ok:false,reason:cancelled}};
       closed=state.status==='CLOSED';
       if(!closed){
         const pre=await projectFor(session);
@@ -957,18 +1006,25 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
       // Ensayo: valida spec y presupuesto antes de tocar el slot.
       createMission(cleanSpec);
       }catch(error){throw new Error(String(error?.message??error)+INIT_EXAMPLE);}
-      const parked=await freeSlot(session);
+      // Slot ocupado: lo terminal se archiva ya; una misión ociosa se estaciona recién después de validar
+      // este init (más abajo). Si algo falla después de estacionar, el error lo dice al final.
+      const idleSlot=await freeSlot(session),park={parked:null};
+      const create=async()=>{
       let found=null,memory;
       try{found=await readPointer(github,target.repo,target.base);}
       catch(error){memory={error:'MEMORY_UNAVAILABLE: '+clean(error,secrets())};}
+      let previous,priorChecked,baseSha;
+      // Validaciones de la corrida que no dependen del slot. Se repiten tras estacionar: liberar el hito
+      // de la misión estacionada cambia la corrida y su intento previo.
+      const preflight=async()=>{
       const recent=await rr(db=>db.prepare('SELECT project_id FROM projects WHERE repo=? COLLATE NOCASE ORDER BY created_at DESC LIMIT 1').get(target.repo));
-      const previous=recent&&await rr(db=>loadRun(db,recent.project_id));
+      previous=recent&&await rr(db=>loadRun(db,recent.project_id));
       if(previous?.status==='ACTIVE'){
         if(previous.ownerClient!==session.clientId)throw new Error('RUN_OTHER_CLIENT: la corrida pertenece a otro cliente');
         if(previous.repo.toLowerCase()!==target.repo.toLowerCase()||previous.base!==target.base)
           throw new Error('RUN_REPO_MISMATCH: repositorio o base distintos de la corrida');
       }
-      let priorChecked=null;
+      priorChecked=null;
       if(milestone&&previous?.status==='ACTIVE'){
         const h=previous.milestones.find(x=>x.id===milestone.id),last=h?.attempts.at(-1);
         if(last){
@@ -981,17 +1037,30 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
           priorChecked={missionId:last.missionId,revision:previous.revision};
         }
       }
-      let baseSha=null;
+      baseSha=null;
       if(milestone&&previous?.status==='ACTIVE')
         try{baseSha=await github.branchHead(target.repo,target.base);}
         catch{throw new Error('GITHUB_UNAVAILABLE: no se pudo leer HEAD de la base');}
+      };
+      await preflight();
+      if(idleSlot){
+        if(previous?.status==='ACTIVE'){
+          if(!milestone&&outsidePlan===undefined)
+            throw new Error('RUN_MILESTONE_REQUIRED: el repositorio tiene una corrida de hitos; indica milestone {id, final} (listos: '+readyMilestones(previous).map(x=>x.id).join(', ')+') u outsidePlan');
+          // Ensayo sobre la corrida como quedaría tras estacionar (hito liberado): un hito no disponible o un
+          // motivo inválido se rechazan antes de cancelar nada.
+          const at=new Date().toISOString(),probe=randomUUID();
+          const holds=previous.milestones.some(x=>x.running?.missionId.toLowerCase()===idleSlot.id.toLowerCase());
+          const freed=holds?releaseMilestone(previous,{missionId:idleSlot.id,reason:'Misión cancelada',now:at}):previous;
+          if(milestone)claimMilestone(freed,{milestoneId:milestone.id,missionId:probe,final:milestone.final,baseSha,now:at});
+          else recordOutsidePlan(freed,{missionId:probe,reason:outsidePlan,now:at});
+        }
+        await parkIdle(idleSlot,session,park);
+        await preflight();
+      }
       let runInfo=null,autostart;
       const mission=await transact((existing,ctx)=>{
-        if(existing){
-          const slot=slotInfo(ctx.db,existing,session);
-          throw new Error('MISSION_ACTIVE: '+slot.id+' en '+slot.repo+', última actividad '+slot.lastActivity+
-            '; adóptala con zana_mission_adopt o cancélala con zana_mission_cancel');
-        }
+        if(existing)throw new Error(slotBusy(slotInfo(ctx.db,existing,session)));
         const m=createMission(cleanSpec);
         ctx.db.prepare('INSERT INTO remote_missions(mission_id,repo,base,branch,code_units,created_session,created_at) VALUES(?,?,?,?,?,?,?)')
           .run(m.id,target.repo,target.base,missionBranch(m.id),JSON.stringify(codeUnits),session.sessionId,m.createdAt);
@@ -1055,7 +1124,14 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
       return {...publicStatus(mission),github:{repo:target.repo,base:target.base,branch:missionBranch(mission.id)},codeUnits,memory,
         ...(runInfo?{run:runInfo}:{}),
         ...(autostart.ok?{unit:autostart.unit}:{autostart:{ok:false,reason:autostart.reason+': '+autostart.message}}),
-        next:fastNext(mission.id),...(parked?{parked}:{})};
+        next:fastNext(mission.id),...(park.parked?{parked:park.parked}:{})};
+      };
+      try{return await create();}
+      catch(error){
+        if(!park.parked)throw error;
+        const note=' (se estacionó la misión '+park.parked.missionId+' de '+park.parked.repo+')';
+        throw new Error(String(clean(error,secrets())).slice(0,300-note.length)+note);
+      }
     },
     async zana_start_batch({hostReport={},leaseSeconds},session){
       let batch;
@@ -1234,6 +1310,8 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
       if(auto)return rw(db=>{
         if(sessionReviews(db,session.sessionId,auto.id))
           throw new Error('REVIEWER_READ_ONLY: this session reviews mission '+auto.id+' and cannot change it');
+        if(!authorOf(db,auto.id,session))
+          throw new Error('NOT_AUTHOR: la misión '+auto.id+' ya se cerró sola y es de otra sesión: solo su autora (o una sesión de su mismo cliente OAuth) puede reemplazar el resumen; no hay nada que cerrar aquí');
         const base={id:auto.id,status:'CLOSED',already:true,archived:auto.archived};
         if(!auto.synthetic)return base;
         const memory=saveCloseSummary(db,{id:auto.id,projectId:missionProject(db,auto.id),summary,session});
@@ -1324,10 +1402,12 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
       try{measured=JSON.parse(last.line_budget);}catch{measured=null;}
       const maxLines=Number.isSafeInteger(measured?.lines)&&Array.isArray(measured.touched)&&!measured.truncated?correctionLimit(measured.lines):null;
       return {missionId:id,unitId,correctsTicket:last.ticket_id,sha:last.sha,
-        ...(threadsMode?{unresolvedThreads}:{}),mission:publicStatus(added),...(started.ok?{unit:started.unit}:{}),
+        ...(threadsMode?{unresolvedThreads}:{}),mission:publicStatus(added),...(started.ok?{unit:started.unit}:
+          started.reason==='SESSION_NOT_AUTHOR'?{autostart:{ok:false,reason:'SESSION_NOT_AUTHOR: la unidad '+unitId+' quedó PENDING y no se arrancó nada; '+started.message}}:{}),
         correctionBudget:{files:'los archivos del PR y tests',prFiles:maxLines===null?null:measured.touched.slice(0,100),maxLines,
           ...(maxLines===null?{unmeasured:'el ticket no guardó la medida del PR: zana_review_request responde CORRECTION_UNMEASURED'}:{})},
         next:started.ok?'unit '+started.unit.id+' is already RUNNING for this session → write on the mission branch (only the PR files and tests, at most correctionBudget.maxLines lines) → zana_review_request (it runs the checks and completes the unit)'
+          :started.reason==='SESSION_NOT_AUTHOR'?'la unidad '+unitId+' quedó PENDING: esta sesión no es la autora de la misión. Sigue en la conversación autora o adopta la misión con zana_mission_adopt (mismo cliente OAuth); después escribe en la rama y llama zana_review_request'
           :'zana_start_batch → write on the mission branch (only the PR files and tests, at most correctionBudget.maxLines lines) → zana_checks_start/zana_checks_status until green → zana_complete_unit → zana_review_request'};
     },
     // Move a RUNNING unit to this session (after a restart or a new MCP

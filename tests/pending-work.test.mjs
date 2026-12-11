@@ -52,8 +52,8 @@ test('REVIEW_READY: solo los tickets OPEN vigentes de este cliente, del más ant
 test('REVIEW_DONE y MISSION_ACTIVE: la misión del slot, si es de este cliente o no se puede saber',()=>{
   const t=setup();
   try{
-    // Sin registro remoto ni actividad no se sabe de quién es: se muestra, sin repo ni rama.
-    assert.deepEqual(t.work({mission:mission()}),[{kind:'MISSION_ACTIVE',missionId:'m-one',repo:null,branch:null,status:'ACTIVE'}]);
+    // Sin registro remoto ni actividad no se sabe de quién es: solo que el slot está ocupado, sin datos de la misión.
+    assert.deepEqual(t.work({mission:mission()}),[{kind:'MISSION_ACTIVE',missionId:'m-one'}]);
     t.remote('m-one','["code","fix"]');t.activity('m-one',ME);t.activity('m-one',null);
     const active={kind:'MISSION_ACTIVE',missionId:'m-one',repo:'o/r',branch:'zana/m-one',status:'ACTIVE'};
     assert.deepEqual(t.work({mission:mission()}),[active]);

@@ -374,7 +374,10 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
       const client=u=>db.prepare('SELECT client_id FROM remote_sessions WHERE session_id=?').get(u.run?.sessionId??'')?.client_id??session.clientId;
       if(running.some(u=>expiry(u)>now||client(u)!==session.clientId))return no('UNIT_HELD');
       if(apply){
-        for(const u of running){u.run.previousSessionId=u.run.sessionId??null;u.run.sessionId=session.sessionId;u.run.host=session.host;u.run.auto=true;lease(u);}
+        // Cerco: el paquete que la sesión anterior obtuvo por zana_start_batch (token y generación) deja de
+        // valer al cambiar de dueña; un heartbeat o complete tardío suyo responde «stale».
+        for(const u of running){u.run.previousSessionId=u.run.sessionId??null;u.run.sessionId=session.sessionId;u.run.host=session.host;u.run.auto=true;
+          u.run.token=randomUUID();u.run.leaseGeneration=(u.run.leaseGeneration||0)+1;lease(u);}
         mission.revision++;
         recordActivity(db,{sessionId:session.sessionId,clientId:session.clientId,missionId:mission.id,kind:'UNIT_REBIND',tool});
       }
@@ -462,7 +465,14 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
       openPull=(await github.openPullsFor(slot.repo,slot.branch)).find(p=>p?.head?.ref===slot.branch)?.number??null;
     }catch{blocked=true;}
     if(blocked||openPull)throw new Error(slotBusy(slot,openPull));
-    await ops.zana_mission_cancel({expectedMissionId:slot.id},session);
+    // La misión pudo retomarse mientras se consultaba GitHub: la cancelación revalida, en su propia
+    // transacción, que la última actividad sigue siendo la de la foto; si cambió, no se estaciona.
+    try{await ops.zana_mission_cancel({expectedMissionId:slot.id,expectedLastActivity:slot.lastActivity},session);}
+    catch(error){
+      if(!String(error?.message).startsWith('MISSION_RESUMED:'))throw error;
+      const fresh=await rr((db,mission)=>mission?.id===slot.id?slotInfo(db,mission,session):null);
+      throw new Error(fresh?slotBusy(fresh):'MISSION_CHANGED: la misión del slot cambió; reintenta');
+    }
     mark.parked={missionId:slot.id,repo:slot.repo,branch:slot.branch};
     await operations.archive();
     await audit({caller:session,tool:'zana_mission_init.slot',missionId:slot.id,outcome:'AUTO_PARKED_IDLE',category:'write',
@@ -1234,6 +1244,9 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
       try{await transact((mission,ctx)=>{
         if(mission?.id!==lockedId||(proof&&mission.id!==proof.missionId))
           throw new Error('MISSION_CHANGED: reintenta cancel sin efectos');
+        // Solo interno (estacionamiento del init): atómico con la cancelación.
+        if(args?.expectedLastActivity&&slotInfo(ctx.db,mission,session).lastActivity!==args.expectedLastActivity)
+          throw new Error('MISSION_RESUMED: la misión recibió actividad después de la foto; no se estaciona');
         guard(ctx.db,mission,session,'zana_mission_cancel');
         status=cancelMission(mission);
         const pid=missionProject(ctx.db,mission.id);
@@ -1560,13 +1573,16 @@ export function createRemoteRuntime({env=process.env,config=remoteConfig(env),fe
       }
       // Lo que sigue al merge (registro del hito ya hecho o no aplicable): cierre, archivo y next.
       // Un fallo ahí nunca convierte un merge real en error.
+      // Margen para el cierre: 5 s, o un cuarto del deadline cuando este es corto (con el mínimo de 5 s
+      // el margen fijo impedía cerrar siempre).
+      const closeMargin=Math.min(5000,Math.floor(config.toolDeadlineMs/4));
       const finish=async run=>{
         const out={...result,...(run?{run}:{})};
         if(result.state!=='MERGED')return out;
         const auto=run&&run.recorded!==true
           ?{closed:false,archived:false,autoClose:{ok:false,reason:'RUN_NOT_RECORDED: el hito no quedó registrado ('+run.reason+'); usa zana_project_reconcile y repite zana_merge'}}
-          :Date.now()-startedAt>=config.toolDeadlineMs-5000
-            ?{closed:false,archived:false,autoClose:{ok:false,reason:'DEADLINE: no quedó tiempo para cerrar; repite zana_merge (es idempotente)'}}
+          :Date.now()-startedAt>=config.toolDeadlineMs-closeMargin
+            ?{closed:false,archived:false,autoClose:{ok:false,reason:'DEADLINE: no quedó tiempo para cerrar; repite zana_merge (es idempotente) o cierra con zana_mission_close y zana_mission_archive'}}
             :await closeAfterMerge(id,session,given,result);
         let next=null;
         try{next=await ops.zana_project_next({repo:ctx.repo},session);}catch{next=null;}

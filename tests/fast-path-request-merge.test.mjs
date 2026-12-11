@@ -332,15 +332,35 @@ test('un fallo del autocierre no esconde el MERGED y el reintento termina lo pen
   }finally{operations.archive=archive;await f.cleanup();}
 });
 
-test('merge sin tiempo para cerrar responde MERGED con autoClose DEADLINE',async()=>{
+test('merge con el deadline mínimo de tool (5 s) igual cierra y archiva',async()=>{
   const f=await remoteFixture({envExtra:{ZANA_TOOL_DEADLINE_MS:'5000'}});
   try{
     const m=await approved(f);
     const merged=await f.call('zana_merge',{missionId:m.missionId,summary},m.author);
-    assert.deepEqual([merged.state,merged.closed,merged.archived],['MERGED',false,false]);
-    assert.match(merged.autoClose.reason,/^DEADLINE: .*repite zana_merge/);
-    assert.equal((await readState()).status||'ACTIVE','ACTIVE');
+    assert.deepEqual([merged.state,merged.closed,merged.archived],['MERGED',true,true],JSON.stringify(merged.autoClose));
+    assert.equal(await readState(),null);
   }finally{await f.cleanup();}
+});
+
+test('merge sin tiempo para cerrar responde MERGED con autoClose DEADLINE y una salida recuperable',async()=>{
+  const f=await remoteFixture({envExtra:{ZANA_TOOL_DEADLINE_MS:'5000'}});
+  const realNow=Date.now;let skew=0;
+  try{
+    const m=await approved(f);
+    // El merge real consume casi todo el plazo: el reloj avanza 4 s cuando GitHub responde.
+    Date.now=()=>realNow()+skew;
+    const merge=f.runtime.github.merge.bind(f.runtime.github);
+    f.runtime.github.merge=async(...args)=>{const r=await merge(...args);skew=4000;return r;};
+    const merged=await f.call('zana_merge',{missionId:m.missionId,summary},m.author);
+    assert.deepEqual([merged.state,merged.closed,merged.archived],['MERGED',false,false]);
+    assert.match(merged.autoClose.reason,/^DEADLINE: .*repite zana_merge .*zana_mission_close y zana_mission_archive/);
+    assert.equal((await readState()).status||'ACTIVE','ACTIVE');
+    // La salida manual funciona.
+    skew=0;
+    assert.equal((await f.call('zana_mission_close',{summary},m.author)).error,undefined);
+    assert.equal((await f.call('zana_mission_archive',{},m.author)).error,undefined);
+    assert.equal(await readState(),null);
+  }finally{Date.now=realNow;await f.cleanup();}
 });
 
 test('hito sin registrar: no se cierra la misión y el reintento pide reconciliar',async()=>{

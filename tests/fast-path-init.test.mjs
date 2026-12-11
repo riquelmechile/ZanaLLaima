@@ -191,7 +191,8 @@ test('sesiones: solo la autora vigente maneja la unidad; la adopción la liga y 
     const adopted=await f.call('zana_mission_adopt',{missionId:m.id},b);
     assert.deepEqual([adopted.adopted,adopted.unit.id,adopted.unit.status],[true,'code','RUNNING']);
     let u=await unitOf();
-    assert.deepEqual([u.attempts,u.run.leaseGeneration,u.run.sessionId,u.run.previousSessionId],[1,1,b.sessionId,a.sessionId]);
+    // El traspaso rota token y generación: el paquete de la sesión anterior deja de valer.
+    assert.deepEqual([u.attempts,u.run.leaseGeneration,u.run.sessionId,u.run.previousSessionId],[1,2,b.sessionId,a.sessionId]);
     assert.equal(isErr(await write(f,m,b)),false);
     assert.match(errText(await write(f,m,a)),noUnit('no es la autora vigente'));
     // Estado heredado: la unidad quedó a nombre de la sesión vieja y venció después de la adopción.
@@ -256,14 +257,15 @@ test('flujo viejo: units explícitas con next_batch, start_batch, heartbeat y co
     await transact(s=>{s.units[0].run.sessionId=c.sessionId;s.revision++;return s;});
     assert.equal(isErr(await write(f,m,a)),false);
     const u=await unitOf();
-    assert.deepEqual([u.attempts,u.run.leaseGeneration,u.run.sessionId,u.run.previousSessionId],[1,1,a.sessionId,c.sessionId]);
+    assert.deepEqual([u.attempts,u.run.leaseGeneration,u.run.sessionId,u.run.previousSessionId],[1,2,a.sessionId,c.sessionId]);
     // Una unidad vencida sin sesión registrada (estado heredado) también la retoma la creadora.
     await transact(s=>{const x=s.units[0];delete x.run.sessionId;x.run.expiresAt=new Date(Date.now()-1000).toISOString();s.revision++;return s;});
     assert.equal(isErr(await write(f,m,a)),false);
     assert.deepEqual([(await unitOf()).run.sessionId,(await unitOf()).run.previousSessionId],[a.sessionId,null]);
-    // El token no cambió: el flujo viejo lo recupera con zana_start_batch y completa.
+    // El traspaso rotó el token: el paquete viejo ya no sirve y el flujo viejo recupera el nuevo con zana_start_batch.
     const again=(await f.call('zana_start_batch',{},a)).packets[0];
-    assert.equal(again.token,packet.token);
+    assert.notEqual(again.token,packet.token);
+    assert.ok(again.leaseGeneration>packet.leaseGeneration);
     f.api.state.push(m.github.branch,sha('a'));f.api.state.green(sha('a'));
     const done=await f.call('zana_complete_unit',{unitId:'code',token:again.token,leaseGeneration:again.leaseGeneration,
       outcome:{success:true,summary:'código listo',evidence:['checks verdes']}},a);

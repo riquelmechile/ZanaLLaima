@@ -12,8 +12,9 @@ Vía rápida: el servidor maneja solo la maquinaria (unidad, lease, checks, cier
 - Lease automático: al escribir por `zana_ds_github` o completar, el servidor renueva o recupera el lease de la sesión autora sin gastar intentos y arranca la unidad de código lista. `zana_correction_start` y `zana_mission_adopt` dejan la unidad ligada a la sesión.
 - Slot de misión: una misión terminal se archiva sola al iniciar otra; una sin actividad por `ZANA_MISSION_IDLE_PARK_HOURS` (6 por defecto, 0 lo apaga) se cancela y archiva con `AUTO_PARKED_IDLE` solo si no pierde trabajo entregado (sin PR abierto, sin ticket vigente, sin APPROVE por fusionar) y la creó el mismo cliente; si no, `MISSION_ACTIVE` dice qué hay y qué hacer. `zana_mission_cancel` acepta `expectedMissionId`.
 - `zana_mission_status` y `zana_next_batch` sin misión responden un estado neutro en vez de error.
+- Al traspasar una unidad a otra sesión (adopción) rotan su token y su generación: el paquete que la sesión anterior obtuvo por `zana_start_batch` deja de valer. El estacionamiento revalida la inactividad dentro de la misma transacción que cancela.
 - `zana_review_request` inicia los checks si faltan, espera hasta unos 30 s y responde `CHECKS_PENDING` o `CHECKS_FAILED` sin emitir ticket ni gastar ronda, y `CHECKS_STALLED` si a los 10 minutos ningún check corrió sobre el SHA; con checks verdes completa sola la unidad de código y relee el head antes de emitir el ticket (`HEAD_MOVED`).
-- `zana_merge` acepta `summary`, cierra y archiva la misión tras `MERGED` y devuelve `next` con los hitos listos de la corrida. El reintento sobre una misión ya fusionada es idempotente, igual que `zana_mission_close` y `zana_mission_archive` después del cierre automático.
+- `zana_merge` acepta `summary`, cierra y archiva la misión tras `MERGED` y devuelve `next` con los hitos listos de la corrida. El margen para cerrar se adapta al deadline de tool (antes, con el mínimo de 5 s, nunca cerraba). El reintento sobre una misión ya fusionada es idempotente, igual que `zana_mission_close` y `zana_mission_archive` después del cierre automático.
 
 ### Revisión
 

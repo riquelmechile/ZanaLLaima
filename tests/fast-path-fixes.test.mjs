@@ -347,3 +347,68 @@ test('skill zana-odd: autorización del merge, largo de summary, CHECKS_STALLED 
   assert.match(odd,/\| `MISSION_ACTIVE` \|[^\n]*`zana_mission_adopt` para terminarla; antes de `zana_mission_cancel`, pregunta al usuario/);
   assert.ok(Buffer.byteLength(odd)<=5000,'zana-odd cabe en 5000 bytes: '+Buffer.byteLength(odd));
 });
+
+// ── Hallazgos de la revisión automática de Codex sobre el PR ──
+const expireUnit=(id='code',ms=-1000)=>transact(m=>{m.units.find(u=>u.id===id).run.expiresAt=new Date(Date.now()+ms).toISOString();m.revision++;return m;});
+
+test('traspaso de unidad: el paquete de la sesión anterior deja de valer al adoptar (token y generación rotan)',async()=>{
+  const f=await remoteFixture();
+  try{
+    const a=await f.session(),b=await f.session();
+    const m=await f.call('zana_mission_init',{spec:f.spec,github:gh},a);
+    const packet=(await f.call('zana_start_batch',{leaseSeconds:30},a)).packets[0];
+    assert.equal(packet.unitId,'code');
+    await expireUnit();
+    const adopted=await f.call('zana_mission_adopt',{missionId:m.id},b);
+    assert.equal(adopted.adopted,true,adopted.error);
+    let u=await unit('code');
+    assert.equal(u.run.sessionId,b.sessionId);
+    assert.notEqual(u.run.token,packet.token);
+    assert.equal(u.run.leaseGeneration,packet.leaseGeneration+1);
+    // La sesión vieja llega tarde con su paquete: ni renueva ni completa la unidad de la nueva dueña.
+    const beat=await f.call('zana_unit_heartbeat',{unitId:'code',token:packet.token,leaseGeneration:packet.leaseGeneration,leaseSeconds:60},a);
+    assert.match(beat.error,/Invalid or stale/);
+    f.api.state.push('zana/'+m.id,sha('a'));f.api.state.green(sha('a'));
+    const late=await f.call('zana_complete_unit',{unitId:'code',token:packet.token,leaseGeneration:packet.leaseGeneration,
+      outcome:{success:false,summary:'llegó tarde',evidence:['e']}},a);
+    assert.match(late.error,/Invalid or stale run token/);
+    u=await unit('code');
+    assert.deepEqual([u.status,u.run.sessionId],['RUNNING',b.sessionId]);
+    // La nueva dueña recupera el paquete vigente y completa.
+    const fresh=(await f.call('zana_start_batch',{},b)).packets[0];
+    assert.equal(fresh.token,u.run.token);
+    const done=await f.call('zana_complete_unit',{unitId:'code',token:fresh.token,leaseGeneration:fresh.leaseGeneration,
+      outcome:{success:true,summary:'código listo',evidence:['checks verdes']}},b);
+    assert.equal(done.error,undefined,done.error);
+  }finally{await f.cleanup();}
+});
+
+test('estacionar: si la misión ociosa se retoma mientras se consulta GitHub, no se cancela',async()=>{
+  const f=await remoteFixture();
+  try{
+    const a=await f.session(),b=await f.session();
+    const old=await f.call('zana_mission_init',fast,a);
+    await age(old.id);
+    // La autora retoma (su actividad mueve la última actividad) justo durante la consulta de PR abiertos.
+    const openPullsFor=f.runtime.github.openPullsFor.bind(f.runtime.github);
+    let resumed=0;
+    f.runtime.github.openPullsFor=async(...args)=>{
+      const pulls=await openPullsFor(...args);
+      resumed++;
+      await remoteWrite(db=>db.prepare('UPDATE active_mission SET updated_at=? WHERE id=?').run(new Date().toISOString(),old.id));
+      return pulls;
+    };
+    const second=await f.call('zana_mission_init',{spec:{objective:'Otra misión mientras la primera se retoma'},github:gh},b);
+    assert.ok(resumed>=1);
+    assert.match(second.error,busy(old.id));
+    const state=await readState();
+    assert.deepEqual([state.id,state.status||'ACTIVE'],[old.id,'ACTIVE']);
+    assert.deepEqual((await slotAudit()).filter(([,outcome])=>outcome==='AUTO_PARKED_IDLE'),[]);
+    // Sin la reanudación, la misma misión ociosa sí se estaciona.
+    f.runtime.github.openPullsFor=openPullsFor;
+    await age(old.id);
+    const third=await f.call('zana_mission_init',{spec:{objective:'Otra misión con la primera realmente ociosa'},github:gh},b);
+    assert.equal(third.error,undefined,third.error);
+    assert.equal(third.parked.missionId,old.id);
+  }finally{await f.cleanup();}
+});

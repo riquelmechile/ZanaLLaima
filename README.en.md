@@ -37,10 +37,10 @@ GPT codes, tests and reviews on GitHub with no terminal: a remote MCP sets the r
   <img src="assets/diagrams/flujo.en.svg" alt="Workflow: the author conversation creates the mission, commits to the branch and opens the PR, waits for green checks, completes the unit and requests a ticket; a new reviewer conversation claims the ticket, reads the full diff, runs the four lenses and finalizes; GitHub receives the signed review and zana_merge merges with the exact SHA." width="100%">
 </p>
 
-1. **Author conversation.** GPT loads the `zana-odd` skill and creates the mission (`github: {repo, base}`).
-   - While the code unit is `RUNNING`, it writes **only** through `zana_ds_github` and **only** to `zana/<missionId>`.
-   - It opens the PR and runs the checks until they are green: one Actions run per finished SHA, not one per commit.
-   - Then it **completes the unit**, and only after that requests a ticket with `zana_review_request`. While a code unit is still `RUNNING`, that call returns `UNIT_STILL_RUNNING`.
+1. **Author conversation.** GPT loads the `zana-odd` skill and creates the mission with `zana_mission_init` (`objective` and `github: {repo, base}`). The server creates the code unit, starts it for that session and keeps the lease alive.
+   - It writes **only** through `zana_ds_github` and **only** to `zana/<missionId>`.
+   - It opens the PR and calls `zana_review_request`. The server starts the checks on the head if they are missing and waits about 30 s: one Actions run per finished SHA, not one per commit.
+   - Without green checks the call returns `CHECKS_PENDING` (call again) or `CHECKS_FAILED` (with `logTail`), issuing no ticket and spending no review round. With green checks it completes the code unit by itself and returns the ticket. `UNIT_STILL_RUNNING` remains for a unit held by another session or with an expired lease.
 2. **Reviewer conversation (new).** You paste "Review ticket ZR-… with ZanaLLaima".
    - That session claims the ticket. It cannot be the author, it cannot have written anything and it must be newer than the ticket.
    - It is read-only and reads every page of the diff.
@@ -48,7 +48,7 @@ GPT codes, tests and reviews on GitHub with no terminal: a remote MCP sets the r
 3. **Delivery.** ZanaLLaima re-reads the PR head.
    - If it moved, the result is `STALE_SHA`.
    - Otherwise it publishes the review signed by the reviewer account plus the `zana/4r` status.
-   - `zana_merge` merges with `sha` set to the verified head.
+   - `zana_merge` merges with `sha` set to the verified head. After `MERGED` it closes and archives the mission by itself (it accepts `summary`); with a project run it returns `next`.
    - If the review requested changes, `zana_correction_start` opens a correction unit and the cycle repeats with a new ticket.
 
 ## What it guarantees and what it doesn't
@@ -73,7 +73,7 @@ Your real values (domain, accounts, tokens and operator password) live **only** 
 
 ## Project status
 
-**Version 0.10.0, alpha.** Experimental software for **one instance per operator**. Remote mode has been live since November 9, 2026; the ticket → 4R → `zana.review.done` → adoption → merge loop was observed in content-engine-harness PR #1 (Nov 13), and the reviewer monitor in PR #3 (Nov 14).
+**Version 0.11.0, alpha.** Experimental software for **one instance per operator**. Remote mode has been live since November 9, 2026; the ticket → 4R → `zana.review.done` → adoption → merge loop was observed in content-engine-harness PR #1 (Nov 13), and the reviewer monitor in PR #3 (Nov 14). The 0.11.0 fast path is implemented and tested; it has **not yet been observed live**.
 
 | Component | Status |
 | --- | --- |
@@ -82,6 +82,9 @@ Your real values (domain, accounts, tokens and operator password) live **only** 
 | GitHub MCP downstream and allowlist policy (v2.1.0) | In real use against the official GitHub MCP |
 | Checks, tickets, lenses, review by the reviewer account, delivery and merge | In real use: 3 complete missions. In one, the reviewer conversation found a critical bug, requested changes, and another conversation approved the fix |
 | Per-project memory, PR size limits and bounded correction rounds | Implemented and tested; in use |
+| Author fast path: `zana_mission_init` with `objective` and `github`, automatic lease, `zana_review_request` that starts the checks and completes the unit, `zana_merge` that closes and archives | Implemented and tested; **not yet observed live**. The tools of the previous flow still work |
+| One-call review (`lenses` in `zana_review_finalize`), idempotent claim, idle `CLAIMED` ticket returning to `OPEN`, and reminders | Implemented and tested; **not yet observed live** |
+| Stored notifications (`UNDELIVERED`), `pending` in `zana_session_status`, and checks fallback to the repository's own CI (`REPO_CI`) | Implemented and tested; **not yet observed live** |
 | Project interview, plan with alternatives and per-client drafts (`zana_discovery_*`, `zana_project_plan_draft`, `zana_workspace_*`) | Deployed and tested by the operator on November 11, 2026. They are drafts: they create no repositories and authorize nothing |
 | MCP Apps approval panel | Observed in real use since November 12, 2026: one operator click in ChatGPT approved the plan and authorized the repository |
 | Operator plan approval (`zana_plan_approval_request`, `zana_plan_approval_status`, `/operator/approve` page) | Fallback when the client does not display panels: the decision is made on the server page with operator authentication |
@@ -138,7 +141,7 @@ CI runs on Node 22.16.0, 22.23.4 and 24, with multi-process stress, coverage (�
 ### Modules
 
 - **Remote:**
-  - `src/http.mjs`, `src/oauth.mjs`, `src/remote.mjs`: Streamable HTTP with sessions, OAuth with closed registration, and the 50 remote tools.
+  - `src/http.mjs`, `src/oauth.mjs`, `src/remote.mjs`: Streamable HTTP with sessions, OAuth with closed registration, and the 59 remote tools.
   - `src/downstream.mjs`, `src/github-policy.mjs`, `src/github-api.mjs`: GitHub MCP gateway, allowlist and REST client with a breaker.
   - `src/checks.mjs`, `src/remote-review.mjs`, `src/github-delivery.mjs`, `src/skills.mjs`: Actions checks, tickets and paged diff, delivery and merge, skills.
   - `src/remote-state.mjs`, `src/remote-config.mjs`, `src/deadline.mjs`, `src/redact.mjs`, `src/actor-assertion.mjs`: sessions, audit and retention, configuration, per-tool deadlines, secret redaction and actor assertion.
@@ -159,7 +162,7 @@ export ZANA_REVIEW_TARGET_REF=refs/heads/main
 node src/mcp.mjs
 ```
 
-In stdio mode the server exposes 24 MCP tools, and `tests/sdk-mcp.test.mjs` checks the catalog against that number. Remote mode exposes 50 (see [docs/mcp-v2.md](docs/mcp-v2.md)). Storage administration (restore, adopt, cleanup) remains operator-only CLI: [docs/sqlite-storage.md](docs/sqlite-storage.md). The guide for the human steps is [docs/operator-checklist.md](docs/operator-checklist.md).
+In stdio mode the server exposes 24 MCP tools, and `tests/sdk-mcp.test.mjs` checks the catalog against that number. Remote mode exposes 59 (see [docs/mcp-v2.md](docs/mcp-v2.md)). Storage administration (restore, adopt, cleanup) remains operator-only CLI: [docs/sqlite-storage.md](docs/sqlite-storage.md). The guide for the human steps is [docs/operator-checklist.md](docs/operator-checklist.md).
 
 </details>
 

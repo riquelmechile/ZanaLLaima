@@ -15,11 +15,12 @@ test('remote mission init: allowlisted repo, READ units, code units recorded, on
     assert.match((await init({spec:f.spec,github:{repo:'o/r',base:'a..b'}})).error,/Invalid base/);
     const write={...f.spec,units:[{id:'w',effect:'WRITE',paths:['a'],instruction:'x'}]};
     assert.match((await init({spec:write,github:{repo:'o/r',base:'main'}})).error,/Remote missions use READ units/);
-    assert.match((await init({spec:{objective:'xyz'},github:{repo:'o/r',base:'main'}})).error,/between 1 and 100/);
+    // 0.11: sin units el servidor crea la unidad de código; unas units que no son lista siguen fallando.
+    assert.match((await init({spec:{objective:'xyz',units:'nope'},github:{repo:'o/r',base:'main'}})).error,/between 1 and 100/);
     const ok=await init({spec:f.spec,github:{repo:'O/R',base:'main'}});
     assert.deepEqual(ok.codeUnits,['code']);
     assert.equal(ok.github.branch,'zana/'+ok.id);
-    assert.match((await init({spec:f.spec,github:{repo:'o/r',base:'main'}})).error,/Mission exists/);
+    assert.match((await init({spec:f.spec,github:{repo:'o/r',base:'main'}})).error,/^MISSION_ACTIVE: /);
     assert.equal((await f.call('zana_mission_status',{},s)).id,ok.id);
     assert.equal((await f.call('zana_profile',{},s)).assurance,'REQUESTED_ONLY');
     assert.equal((await f.call('zana_capability_status',{},s)).verified.model,null);

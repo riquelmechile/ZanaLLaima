@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {remoteFixture,REVIEWER_TOKEN,REVIEWER_LOGIN,AUTHOR_TOKEN,sha,sleep,readDiff} from './helpers/remote-fixture.mjs';
+import {remoteFixture,REVIEWER_TOKEN,REVIEWER_LOGIN,AUTHOR_TOKEN,sha,sleep,readDiff,exhaustReminders} from './helpers/remote-fixture.mjs';
 import {BOOTSTRAP_TOKEN} from './helpers/fake-github.mjs';
 import {remoteRead,remoteWrite,backupState,restoreBackup,databasePath,storageAdoptQuarantine} from '../src/store.mjs';
 import {sessionIsWriter,markSessionWriter,pruneRemote,registerSession,RETENTION_DAYS} from '../src/remote-state.mjs';
@@ -68,7 +68,7 @@ test('checks: start dispatches or associates on the exact head SHA; status repor
     assert.equal(oldStatus.headMoved,true);
     const done=await f.call('zana_complete_unit',{unitId:'code',token:packet.token,leaseGeneration:packet.leaseGeneration,outcome},author);
     assert.equal(done.checkedSha,sha('b'));
-    assert.match((await f.call('zana_checks_status',{checkId:'00000000-0000'},author)).error,/Unknown checkId/);
+    assert.match((await f.call('zana_checks_status',{checkId:'00000000-0000'},author)).error,/^UNKNOWN_CHECK: checkId desconocido/);
   }finally{await f.cleanup();}
 });
 
@@ -99,14 +99,17 @@ test('review request needs an open mission PR with green checks; claim rules',as
     assert.match((await f.call('zana_review_request',{missionId:noPr.missionId},noPr.author)).error,/PULL_REQUEST_DRAFT/);
     f.api.state.pulls.at(-1).draft=false;
     f.api.state.checkRuns={};
-    // Solo checks saltados: el motivo viaja en el error.
+    // Vía rápida (0.11): sin checks verdes no hay error ni ticket; el servidor los inicia y responde CHECKS_PENDING.
+    // Solo checks saltados: el motivo viaja en note.
     f.api.state.checkRuns[sha('a')]=[{name:'check',status:'completed',conclusion:'skipped',head_sha:sha('a')}];
-    assert.match((await f.call('zana_review_request',{missionId:noPr.missionId},noPr.author)).error,/CHECKS_NOT_GREEN.*PENDING.*ninguno lo probó/);
+    const saltado=await f.call('zana_review_request',{missionId:noPr.missionId},noPr.author);
+    assert.deepEqual([saltado.ticket,saltado.state],[null,'CHECKS_PENDING'],JSON.stringify(saltado));
+    assert.match(saltado.note,/ninguno lo probó/);
     f.api.state.checkRuns={};
-    assert.match((await f.call('zana_review_request',{missionId:noPr.missionId},noPr.author)).error,/CHECKS_NOT_GREEN/);
+    assert.equal((await f.call('zana_review_request',{missionId:noPr.missionId},noPr.author)).state,'CHECKS_PENDING');
     f.api.state.green(sha('a'));
-    // W3 order: a RUNNING code unit blocks the ticket until it is completed.
-    assert.match((await f.call('zana_review_request',{missionId:noPr.missionId},noPr.author)).error,/UNIT_STILL_RUNNING/);
+    // Flujo anterior: zana_complete_unit manual sigue valiendo antes del ticket (la vía rápida que
+    // completa la unidad sola está en tests/fast-path-request-merge.test.mjs).
     assert.equal((await f.call('zana_complete_unit',{unitId:'code',token:noPr.packet.token,leaseGeneration:noPr.packet.leaseGeneration,
       outcome:{success:true,summary:'code done',evidence:['green checks']}},noPr.author)).error,undefined);
     const before=await f.session();
@@ -143,6 +146,7 @@ test('review request needs an open mission PR with green checks; claim rules',as
     // Expired ticket.
     const req2=await f.call('zana_review_request',{missionId:noPr.missionId},noPr.author);
     await remoteWrite(db=>db.prepare("UPDATE review_tickets SET expires_at='2000-01-01T00:00:00.000Z' WHERE state='OPEN'").run());
+    await exhaustReminders(); // sin recordatorios pendientes, el OPEN vencido es EXPIRED
     const fresh=await f.session();
     assert.match((await f.call('zana_review_claim',{ticket:req2.ticket},fresh)).error,/TICKET_EXPIRED/);
     assert.match((await f.call('zana_review_claim',{ticket:req2.ticket},fresh)).error,/TICKET_EXPIRED/);
@@ -183,7 +187,7 @@ test('lens submit validation and finalize preconditions',async()=>{
     assert.match((await sub(clean('risk'))).error,/LENS_ALREADY_SUBMITTED/);
     await sub(clean('readability'));await sub(clean('reliability'));
     // Finalize with three lenses.
-    assert.match((await f.call('zana_review_finalize',{ticket,execution:'PARALLEL_SUBAGENTS'},reviewer)).error,/LENSES_INCOMPLETE: missing lenses: resilience/);
+    assert.match((await f.call('zana_review_finalize',{ticket,execution:'PARALLEL_SUBAGENTS'},reviewer)).error,/LENSES_INCOMPLETE: faltan resilience; envíalos en lenses/);
     await sub(clean('resilience'));
     assert.match((await f.call('zana_review_finalize',{ticket,execution:'PARALLEL_SUBAGENTS'},author)).error,/NOT_REVIEWER/);
     // Finalize with CI red on the ticket SHA publishes nothing.

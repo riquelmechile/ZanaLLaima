@@ -4,9 +4,14 @@ import {join} from 'node:path';
 import {fakeGitHubApi,fakeGitHubMcp,AUTHOR_TOKEN,REVIEWER_TOKEN,REVIEWER_LOGIN,AUTHOR_LOGIN,sha} from './fake-github.mjs';
 import {createRemoteRuntime} from '../../src/remote.mjs';
 import {registerSession} from '../../src/remote-state.mjs';
-import {ensureSchema} from '../../src/store.mjs';
+import {ensureSchema,remoteWrite} from '../../src/store.mjs';
+import {REMIND_KEY,MAX_REMINDERS} from '../../src/remote-review.mjs';
 
 export const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// Deja agotados los recordatorios de todos los tickets: el próximo vencimiento de un OPEN es EXPIRED
+// (con recordatorios disponibles y la misión activa, el servidor lo extiende y vuelve a avisar).
+export const exhaustReminders=()=>remoteWrite(db=>db.prepare('INSERT INTO metadata(key,value) SELECT ?||ticket_id,? FROM review_tickets WHERE true ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+  .run(REMIND_KEY,String(MAX_REMINDERS)));
 // Read every diff page of a claimed ticket (no-op before zana_review_diff exists).
 export async function readDiff(call,ticket,s){
   const first=await call('zana_review_diff',{ticket,page:0},s);
@@ -26,7 +31,8 @@ export async function remoteFixture({envExtra={},mcp={},runtimeOptions={}}={}){
   const ds=await fakeGitHubMcp(mcp);
   const env={ZANA_GITHUB_REPOS:'o/r',ZANA_GITHUB_API_URL:api.url,ZANA_DOWNSTREAM_GITHUB_URL:ds.url,
     ZANA_DOWNSTREAM_GITHUB_TOKEN:AUTHOR_TOKEN,ZANA_REVIEWER_TOKEN:REVIEWER_TOKEN,ZANA_REVIEWER_LOGIN:REVIEWER_LOGIN,...envExtra};
-  const runtime=createRemoteRuntime({env,...runtimeOptions});
+  // zana_review_request sondea los checks PENDING: en los tests esa espera no duerme.
+  const runtime=createRemoteRuntime({env,reviewPoll:{sleep:async()=>{}},...runtimeOptions});
   let n=0;
   const session=async(host='zana-chatgpt',clientId='zc_test')=>{
     await sleep(3); // distinct creation timestamps

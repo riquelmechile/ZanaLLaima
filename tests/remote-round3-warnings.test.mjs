@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {copyFile,rename,writeFile} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
-import {remoteFixture,readDiff,sha} from './helpers/remote-fixture.mjs';
+import {remoteFixture,readDiff,sha,exhaustReminders} from './helpers/remote-fixture.mjs';
 import {remoteWrite,remoteRead,transact,backupState,restoreBackup,storageAdoptQuarantine,databasePath} from '../src/store.mjs';
 import {createMission} from '../src/core.mjs';
 import {pruneRemote} from '../src/remote-state.mjs';
@@ -226,6 +226,7 @@ test('mutations: request expires stale tickets before superseding them',async()=
     const t1=await f.call('zana_review_request',{missionId},author);
     assert.equal(t1.error,undefined);
     await remoteWrite(db=>db.prepare("UPDATE review_tickets SET expires_at='2000-01-01T00:00:00.000Z'").run());
+    await exhaustReminders(); // sin recordatorios pendientes, el OPEN vencido es EXPIRED
     assert.equal((await f.call('zana_review_request',{missionId},author)).error,undefined);
     const states=(await q('SELECT state FROM review_tickets WHERE mission_id=? ORDER BY created_at',missionId)).map(r=>r.state);
     assert.deepEqual(states,['EXPIRED','OPEN'],'an expired OPEN ticket is EXPIRED, not superseded');

@@ -1,5 +1,5 @@
 // PR7: rondas de corrección acotadas. Tras un REQUEST_CHANGES el diff prevSha...sha solo toca
-// archivos del PR o tests y a lo más min(200, ceil(líneas del PR / 2)) líneas sin lockfiles.
+// archivos del PR o tests y a lo más min(600, ceil(líneas del PR / 2)) líneas sin lockfiles.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {remoteFixture,readDiff,sha} from './helpers/remote-fixture.mjs';
@@ -37,11 +37,11 @@ const ext=async(f,r,lines,scope,s=r.author)=>{const p=await remoteRead(db=>JSON.
 const tickets=()=>remoteRead(db=>db.prepare('SELECT COUNT(*) n FROM review_tickets').get().n);
 const compareCalls=f=>f.api.state.requests.filter(x=>/\/compare\/[0-9a-f]{40}\.\.\./.test(x.path)).length;
 
-test('correction helpers: test paths and min(200, ceil(lines/2))',()=>{
+test('correction helpers: test paths and min(600, ceil(lines/2))',()=>{
   for(const p of ['tests/a.mjs','test/a.mjs','__tests__/a.js','src/a.test.mjs','x.spec.ts','src/x.spec.mjs'])assert.equal(isTestPath(p),true,p);
   for(const p of ['src/tests/evil.mjs','lib/test/prod.mjs','foo.test.mjs.js','src/__tests__/prod.mjs','src/a.mjs','contests/a.mjs','src/testing.mjs','mytests/a.mjs'])
     assert.equal(isTestPath(p),false,p);
-  assert.deepEqual([1,2,41,399,400,401,5000].map(correctionLimit),[1,1,21,200,200,200,200]);
+  assert.deepEqual([1,2,41,399,400,401,1199,1200,1201,5000].map(correctionLimit),[1,1,21,200,200,201,600,600,600,600]);
 });
 
 test('correction: only PR files and tests within the cap gives a ticket; correction_start reports the caps',async()=>{
@@ -61,9 +61,9 @@ test('correction: only PR files and tests within the cap gives a ticket; correct
     // New test files of every kind are allowed.
     const tests=await r.request(['test/a.mjs','__tests__/b.js','src/c.test.mjs','lib/d.spec.ts'].map(p=>file(p,1)));
     assert.equal(tests.error,undefined,tests.error);
-    // The whole PR still has its normal 400-line budget.
-    f.api.state.pullFiles['7']=[file('src/sum.mjs',401)];
-    assert.match((await r.request([file('src/sum.mjs',1)])).error,/^OVER_LINE_BUDGET: el PR cambia 401 líneas/);
+    // The whole PR still has its normal 1200-line budget.
+    f.api.state.pullFiles['7']=[file('src/sum.mjs',1201)];
+    assert.match((await r.request([file('src/sum.mjs',1)])).error,/^OVER_LINE_BUDGET: el PR cambia 1201 líneas/);
   }finally{await f.cleanup();}
 });
 
@@ -102,12 +102,12 @@ test('correction: too many lines is OVER_CORRECTION_BUDGET with N and L; lockfil
     assert.equal(lock.error,undefined,lock.error);
     assert.equal(lock.correction.lines,20);
   }finally{await f.cleanup();}
-  // A PR of 450 lines (budget extended): ceil(450/2)=225, capped at 200.
+  // A PR of 1300 lines (budget extended): ceil(1300/2)=650, capped at 600.
   const g=await remoteFixture();
   try{
-    const r=await rejected(g,[file('src/sum.mjs',300,150)],450);
-    assert.match((await r.request([file('src/sum.mjs',201)])).error,/^OVER_CORRECTION_BUDGET: en b{40} \(0 rutas fuera\) el cambio de corrección tiene 201 líneas y el tope de esta ronda es 200;/);
-    assert.equal((await r.request([file('src/sum.mjs',200)])).error,undefined);
+    const r=await rejected(g,[file('src/sum.mjs',800,500)],1300);
+    assert.match((await r.request([file('src/sum.mjs',601)])).error,/^OVER_CORRECTION_BUDGET: en b{40} \(0 rutas fuera\) el cambio de corrección tiene 601 líneas y el tope de esta ronda es 600;/);
+    assert.equal((await r.request([file('src/sum.mjs',600)])).error,undefined);
   }finally{await g.cleanup();}
 });
 

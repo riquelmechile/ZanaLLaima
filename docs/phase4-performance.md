@@ -32,7 +32,7 @@ No se habilitan escritores paralelos por tener rutas diferentes. Antes de permit
 | \`maxWorkStarts\` | 300 | 300 |
 | \`maxLeaseSeconds\` | 300 s | 3600 s |
 | \`maxResultBytes\` | 16 384 bytes | 65 536 bytes |
-| \`maxReviewRounds\` | 5 | 5 |
+| \`maxReviewRounds\` | 5 | 12 (el modo stdio verifica como máximo 5) |
 | \`maxMissionSeconds\` | 86 400 s (24 h) | 604 800 s (7 días) |
 
 La suma de intentos incluye reintentos después de fallos; el límite se consume al **reservar**, no al recibir el resultado. No se permite una misión cuyo presupuesto total sea menor que su número inicial de unidades. Las lecturas fallidas solo pueden reiniciarse dentro del límite. Los WRITE inciertos nunca se reintentan automáticamente; al agotarse los intentos, la reconciliación de “sin efecto” produce un fallo terminal con evidencia del operador en vez de dejar un bucle infinito.

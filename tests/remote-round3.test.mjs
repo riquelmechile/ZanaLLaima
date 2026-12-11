@@ -23,11 +23,13 @@ test('P1-A: zana_review_request refuses while a code unit is still RUNNING, and 
   const f=await remoteFixture();
   try{
     const {author,missionId,packet}=await f.authorReady({complete:false});
-    const early=await f.call('zana_review_request',{missionId},author);
-    assert.match(early.error??'',/UNIT_STILL_RUNNING/,'W3 order: complete the unit before asking for a ticket');
-    await complete(f,author,packet);
+    // Vía rápida (0.11): la sesión autora ya no recibe UNIT_STILL_RUNNING; con checks verdes el
+    // servidor completa la unidad y emite el ticket. Otra sesión sigue sin poder completarla.
+    const stranger=await f.call('zana_review_request',{missionId},await f.session());
+    assert.match(stranger.error??'',/UNIT_STILL_RUNNING/,'W3 order: a session that does not hold the unit cannot skip it');
     const t=await f.call('zana_review_request',{missionId},author);
     assert.equal(t.error,undefined,t.error);
+    assert.deepEqual(t.completedUnits,[packet.unitId]);
   }finally{await f.cleanup();}
 });
 

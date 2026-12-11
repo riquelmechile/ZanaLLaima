@@ -61,14 +61,15 @@ test('suscribirse exige el desafío firmado, el host propio y queda ligado al cl
     t.setAnswer(null);
     const before=t.posts.length,sub=await t.subscribe();
     assert.match(sub.id,/^sub_[0-9a-f]{32}$/);
-    assert.deepEqual([sub.cursor,sub.truncated,sub.refreshBefore],[null,false,new Date(T0+7*86400_000*0.75).toISOString()]);
+    assert.deepEqual([sub.cursor,sub.truncated,sub.refreshBefore],[null,false,new Date(T0+30*86400_000*0.75).toISOString()]);
     const v=t.posts[before];
     assert.equal(v.body.type,'verification');
     assert.equal(v.headers['X-MCP-Subscription-Id'],sub.id);
     assert.equal((await t.subscribe()).id,sub.id);
     assert.equal(t.posts.length,before+1,'renovar con el mismo secreto no vuelve a verificar');
-    assert.deepEqual(eventStatus(t.db,{now:T0}),{subscriptions:1,pending:0,accepted:0,failed:0});
-    assert.equal(eventStatus(t.db,{now:T0+8*86400_000}).subscriptions,0,'vence a los 7 días si no se renueva');
+    assert.deepEqual(eventStatus(t.db,{now:T0}),{subscriptions:1,pending:0,accepted:0,failed:0,undelivered:0,graced:0,missing:[REVIEW_DONE_EVENT,'zana.project.milestone_done','zana.project.ready_to_deliver']});
+    assert.equal(eventStatus(t.db,{now:T0+29*86400_000}).subscriptions,1,'el TTL máximo es de 30 días');
+    assert.deepEqual([eventStatus(t.db,{now:T0+31*86400_000}).subscriptions,eventStatus(t.db,{now:T0+31*86400_000}).graced],[0,1],'vence a los 30 días si no se renueva y queda en gracia');
     assert.ok(!JSON.stringify(eventStatus(t.db,{now:T0})).includes('whsec_'));
     unsubscribeEvent(t.db,{identity:other,input:t.input()});
     assert.equal(eventStatus(t.db,{now:T0}).subscriptions,1,'otro cliente no puede borrar la suscripción');
@@ -80,10 +81,11 @@ test('suscribirse exige el desafío firmado, el host propio y queda ligado al cl
 test('el aviso lleva solo el puntero, va firmado y llega una vez por suscripción del cliente',async()=>{
   const t=setup();
   try{
-    assert.equal(queueEvent(t.db,{clientId:me.clientId,ticketId:TICKET,now:T0}),0,'sin suscripción no hay aviso');
+    assert.equal(queueEvent(t.db,{clientId:me.clientId,ticketId:TICKET,now:T0}),0,'sin suscripción no hay entrega inmediata');
+    assert.equal(eventStatus(t.db,{now:T0}).undelivered,1,'pero el aviso queda guardado');
     const sub=await t.subscribe();
     await t.subscribe(other,{delivery:{mode:'webhook',url:'https://hooks.chatgpt.test.openai.com/cb/2',secret:SECRET}});
-    assert.equal(queueEvent(t.db,{clientId:me.clientId,ticketId:TICKET,now:T0}),1);
+    assert.deepEqual([eventStatus(t.db,{now:T0}).undelivered,eventStatus(t.db,{now:T0}).pending],[0,1],'al suscribirse, el aviso guardado queda ligado a la suscripción nueva');
     assert.equal(queueEvent(t.db,{clientId:me.clientId,ticketId:TICKET,now:T0}),0,'no se duplica');
     assert.throws(()=>queueEvent(t.db,{clientId:me.clientId,ticketId:'ZR-AAAA-BBBB-CCCC-DDDD',now:T0}),/INVALID_EVENT_POINTER/);
     const before=t.posts.length;
@@ -96,7 +98,7 @@ test('el aviso lleva solo el puntero, va firmado y llega una vez por suscripció
     assert.equal(sig,'v1,'+createHmac('sha256',Buffer.alloc(32,7)).update(id+'.'+ts+'.'+sent.raw).digest('base64'));
     assert.equal(sent.headers['X-MCP-Subscription-Id'],sub.id);
     assert.equal(await t.flush(),0);
-    assert.deepEqual(eventStatus(t.db,{now:T0}),{subscriptions:2,pending:0,accepted:1,failed:0});
+    assert.deepEqual(eventStatus(t.db,{now:T0}),{subscriptions:2,pending:0,accepted:1,failed:0,undelivered:0,graced:0,missing:[REVIEW_DONE_EVENT,'zana.project.milestone_done','zana.project.ready_to_deliver']});
   }finally{t.db.close();}
 });
 
@@ -113,18 +115,23 @@ test('reintenta con espera, se rinde a los cinco intentos y nunca envía dos vec
     let now=T0;
     for(let i=0;i<6;i++){now+=600_000;await u.flush(now);}
     assert.equal(u.posts.length,before+5,'cinco intentos como máximo');
-    assert.deepEqual(eventStatus(u.db,{now}),{subscriptions:1,pending:0,accepted:0,failed:1});
-    // 410 del anfitrión: se cierra de inmediato. Suscripción vencida o cliente revocado: no se envía.
+    assert.deepEqual(eventStatus(u.db,{now}),{subscriptions:1,pending:0,accepted:0,failed:1,undelivered:0,graced:0,missing:[REVIEW_DONE_EVENT,'zana.project.milestone_done','zana.project.ready_to_deliver']});
+    // 410 del anfitrión: se borra la suscripción y el aviso queda guardado para la próxima.
     queueEvent(u.db,{clientId:me.clientId,ticketId:'22222222-2222-4222-8222-222222222222',now});
     u.setAnswer(()=>({status:410,body:''}));
     await u.flush(now);
-    assert.equal(eventStatus(u.db,{now}).failed,2);
-    queueEvent(u.db,{clientId:me.clientId,ticketId:'33333333-3333-4333-8333-333333333333',now});
+    const gone=eventStatus(u.db,{now});
+    assert.deepEqual([gone.subscriptions,gone.failed,gone.undelivered],[0,1,1]);
+    // Cliente revocado: no se envía nada y lo guardado se bota.
+    u.setAnswer(null);
+    await u.subscribe(me,{},now);
+    assert.equal(queueEvent(u.db,{clientId:me.clientId,ticketId:'33333333-3333-4333-8333-333333333333',now}),1);
     assert.equal(dropClientEvents(u.db,{clientId:me.clientId,now}),1);
     const sentBefore=u.posts.length;
     await u.flush(now);
     assert.equal(u.posts.length,sentBefore,'revocado el cliente, no sale ningún aviso');
-    assert.deepEqual(eventStatus(u.db,{now}),{subscriptions:0,pending:0,accepted:0,failed:3});
+    assert.deepEqual(eventStatus(u.db,{now}),{subscriptions:0,pending:0,accepted:0,failed:3,undelivered:0,graced:0,
+      missing:[REVIEW_EVENT,REVIEW_DONE_EVENT,'zana.project.milestone_done','zana.project.ready_to_deliver']});
   }finally{u.db.close();}
 });
 

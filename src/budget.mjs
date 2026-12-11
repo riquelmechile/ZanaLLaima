@@ -8,13 +8,14 @@ export const DEFAULT_BUDGET=Object.freeze({
   maxReviewRounds:5,
   maxMissionSeconds:86400,
 });
-const RANGES=Object.freeze({
+// El modo remoto lee estos rangos para acotar sus propios valores por defecto.
+export const RANGES=Object.freeze({
   maxActiveReads:[1,4],
   maxUnitAttempts:[1,3],
   maxWorkStarts:[1,300],
   maxLeaseSeconds:[5,3600],
   maxResultBytes:[1024,65536],
-  maxReviewRounds:[1,5],
+  maxReviewRounds:[1,12],
   maxMissionSeconds:[60,604800],
 });
 const reject=message=>{throw new Error('Mission resource budget: '+message);};

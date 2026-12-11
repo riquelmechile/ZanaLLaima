@@ -84,8 +84,10 @@ test('P1: a ticket request waits for a merge of the same mission in progress (pe
 test('W4: the UNIT_STILL_RUNNING hint names the expired-lease path',async()=>{
   const f=await remoteFixture();
   try{
-    const {author,missionId}=await f.authorReady({complete:false});
-    assert.match((await f.call('zana_review_request',{missionId},author)).error??'',
-      /UNIT_STILL_RUNNING: .*zana_complete_unit.*lease expired: zana_recover_expired → zana_unit_retry → zana_start_batch/);
+    // Vía rápida (0.11): la autora ya no ve este error (el servidor completa su unidad); lo recibe la
+    // sesión que no tiene la unidad, con la salida por adopción y el camino del lease vencido.
+    const {missionId}=await f.authorReady({complete:false});
+    assert.match((await f.call('zana_review_request',{missionId},await f.session())).error??'',
+      /UNIT_STILL_RUNNING: code sigue RUNNING.*zana_mission_adopt.*lease venció: zana_recover_expired → zana_unit_retry → zana_start_batch/);
   }finally{await f.cleanup();}
 });

@@ -4,11 +4,19 @@
 // that SHA without blocking. checksStatus reads the check runs of that exact SHA; on failure it
 // returns the redacted tail of the failed job logs.
 import {randomUUID} from 'node:crypto';
-import {createDeadline,LOG_BUDGET_MS} from './deadline.mjs';
+import {createDeadline,LOG_BUDGET_MS,TOOL_DEADLINE_MS} from './deadline.mjs';
 import {checksForRepo} from './checks-policy.mjs';
 
 const OK=new Set(['success','neutral','skipped']);
 const MAX_FAILED_LOGS=3;
+// Espera en el servidor (status con waitSeconds): mientras el estado sea
+// PENDING se re-consulta cada POLL_MS. La espera termina WAIT_MARGIN_MS antes
+// del deadline de la tool y, con espera, las lecturas se cortan WAIT_SAFETY_MS
+// antes de ese deadline para responder `partial` en vez de TOOL_DEADLINE.
+export const MAX_WAIT_SECONDS=40;
+const POLL_MS=5_000,WAIT_MARGIN_MS=5_000,WAIT_SAFETY_MS=1_000;
+const realSleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const shortCause=error=>String(error?.message??error).replace(/\s+/g,' ').slice(0,140);
 // Versión corta para los errores (clean corta en 300 caracteres).
 export const UNTESTED_REASON='solo checks saltados, ninguno lo probó todavía';
 const UNTESTED_NOTE='Solo hay checks saltados o neutros sobre este SHA: ninguno lo probó todavía. Si acabas de llamar zana_checks_start, vuelve a consultar; no hagas un commit de corrección por esto.';
@@ -49,9 +57,24 @@ export async function actionsJobId(github,repo,run){
   return null;
 }
 
-export function createChecks({github,config,remoteWrite,remoteRead,missionContext,recordActivity}){
+// sleep y now (opcionales, al final) permiten probar la espera sin dormir.
+export function createChecks({github,config,remoteWrite,remoteRead,missionContext,recordActivity,sleep=realSleep,now=Date.now}){
   async function verdict(repo,sha){
     return evaluateRuns(await github.checkRuns(repo,sha),sha,checksForRepo(config,repo).requiredChecks);
+  }
+  // El dispatch del workflow configurado falló. Con 404 (no existe en el repo)
+  // o 422 (no acepta workflow_dispatch) el check se registra igual y vale el
+  // CI propio del repo; un repo sin ningún workflow es NO_CI (si esa consulta
+  // falla no se inventa). Cualquier otro fallo corta con su causa.
+  async function repoCiFallback(repo,workflow,error){
+    const cause=shortCause(error);
+    if(![404,422].includes(error?.status))
+      throw new Error('CHECKS_DISPATCH_FAILED: '+cause+'; no se pudo disparar '+workflow+': reintenta zana_checks_start y, si sigue, avisa al usuario');
+    let total=null;
+    try{total=await github.workflowCount(repo);}catch{total=null;}
+    if(total===0)
+      throw new Error('NO_CI: '+repo+' no tiene workflows de GitHub Actions; instala .github/workflows/'+workflow+' (zana_bootstrap_setup lo revisa) o pide al usuario que configure CI');
+    return cause;
   }
   return {
     verdict,
@@ -59,11 +82,16 @@ export function createChecks({github,config,remoteWrite,remoteRead,missionContex
       const ctx=await missionContext(missionId,session.sessionId,{write:true});
       const sha=await github.branchHead(ctx.repo,ctx.branch);
       const workflow=checksForRepo(config,ctx.repo).workflow;
-      const runs=(await github.workflowRuns(ctx.repo,sha)).filter(r=>r.head_sha===sha&&
-        (String(r.path??'').endsWith('/'+workflow)||String(r.path??'')===workflow));
-      let dispatched=false;
-      if(!runs.length){await github.dispatchWorkflow(ctx.repo,workflow,ctx.branch);dispatched=true;}
+      const all=(await github.workflowRuns(ctx.repo,sha)).filter(r=>r.head_sha===sha);
+      let runs=all.filter(r=>String(r.path??'').endsWith('/'+workflow)||String(r.path??'')===workflow);
+      let dispatched=false,fallbackCause=null;
+      if(!runs.length){
+        try{await github.dispatchWorkflow(ctx.repo,workflow,ctx.branch);dispatched=true;}
+        catch(error){fallbackCause=await repoCiFallback(ctx.repo,workflow,error);runs=all;}
+      }
       const checkId=randomUUID();
+      // La fila guarda el workflow configurado también en el fallback: status
+      // lo compara con la política vigente (CHECKS_POLICY_CHANGED).
       await remoteWrite(db=>{
         recordActivity(db,{sessionId:session.sessionId,clientId:session.clientId,missionId,kind:'CHECKS_START',tool:'zana_checks_start'});
         db.prepare('INSERT INTO remote_checks(check_id,mission_id,sha,workflow,dispatched,session_id,created_at) VALUES(?,?,?,?,?,?,?)')
@@ -71,18 +99,42 @@ export function createChecks({github,config,remoteWrite,remoteRead,missionContex
       });
       return {checkId,missionId,sha,branch:ctx.branch,workflow,dispatched,
         associatedRuns:runs.map(r=>({id:r.id,status:r.status,conclusion:r.conclusion??null,url:r.html_url??null})),
-        note:dispatched?'Dispatched '+workflow+' on '+ctx.branch+'; it runs on the branch head at dispatch time. Status is always read for this exact SHA.':
-          'Associated the runs this SHA already has.'};
+        note:fallbackCause?'No se pudo disparar '+workflow+' ('+fallbackCause+'). Se usarán los check runs que este SHA tenga de cualquier workflow: el CI propio del repo, disparado por el push o el PR'+
+            (runs.length?'.':'; todavía no hay corridas sobre este SHA (si el CI corre en pull_request, abre el PR).')+' Consulta zana_checks_status con waitSeconds: 30.':
+          dispatched?'Dispatched '+workflow+' on '+ctx.branch+'; it runs on the branch head at dispatch time. Status is always read for this exact SHA.':
+          'Associated the runs this SHA already has.',
+        ...(fallbackCause?{fallback:'REPO_CI'}:{})};
     },
-    async status(checkId){
+    // waitSeconds (0-40, por defecto 0): con el estado PENDING el servidor
+    // espera y re-consulta solo, sin pasar el deadline de la tool.
+    async status(checkId,{waitSeconds=0}={}){
+      if(!Number.isInteger(waitSeconds)||waitSeconds<0||waitSeconds>MAX_WAIT_SECONDS)
+        throw new Error('INVALID_WAIT: waitSeconds debe ser un entero entre 0 y '+MAX_WAIT_SECONDS+' (0 no espera; se recomienda 30)');
+      const startedAt=now();
       const row=await remoteRead(db=>db?.prepare('SELECT * FROM remote_checks WHERE check_id=?').get(checkId)??null);
-      if(!row)throw new Error('Unknown checkId');
+      if(!row)throw new Error('UNKNOWN_CHECK: checkId desconocido; llama zana_checks_start o zana_review_request (que inicia los checks solo)');
       const ctx=await missionContext(row.mission_id,null,{allowInactive:true});
       if(row.workflow!==checksForRepo(config,ctx.repo).workflow)
         throw new Error('CHECKS_POLICY_CHANGED: workflow changed since checks_start; start a new check');
-      const deadline=createDeadline(config.toolDeadlineMs);
-      const result=await deadline.step(()=>verdict(ctx.repo,row.sha),'check-runs',
-        {fallback:{state:'UNKNOWN',sha:row.sha,missing:[],runs:[]}});
+      const toolMs=config.toolDeadlineMs??TOOL_DEADLINE_MS;
+      const deadline=createDeadline(toolMs-(waitSeconds?WAIT_SAFETY_MS:0),now);
+      // `cut` es lo que devuelve step cuando el deadline interno no deja leer (y anota 'check-runs' en partial).
+      const cut={state:'UNKNOWN',sha:row.sha,missing:[],runs:[]};
+      const read=()=>deadline.step(()=>verdict(ctx.repo,row.sha),'check-runs',{fallback:cut});
+      let result=await read();
+      const waitFrom=now(),waitEnd=startedAt+Math.min(waitSeconds*1000,toolMs-WAIT_MARGIN_MS);
+      let waitedMs=0,waitError=null;
+      while(result.state==='PENDING'&&!waitError&&now()<waitEnd){
+        await sleep(Math.min(POLL_MS,waitEnd-now()));
+        // Un fallo al re-consultar no bota la espera: queda el último PENDING leído. Lo mismo si el
+        // deadline interno se agota durante la espera: la respuesta es ese último PENDING, con
+        // 'check-runs' en `partial`, y no el UNKNOWN del corte.
+        let next=result;
+        try{next=await read();}catch(error){waitError=shortCause(error);}
+        waitedMs=now()-waitFrom;
+        if(next===cut)break;
+        result=next;
+      }
       let head=null,headError=null;
       try{head=await deadline.step(()=>github.branchHead(ctx.repo,ctx.branch),'branch-head',{fallback:null});}
       catch(error){headError=String(error?.message??error).slice(0,200);}
@@ -104,7 +156,9 @@ export function createChecks({github,config,remoteWrite,remoteRead,missionContex
       }
       return {checkId,missionId:row.mission_id,...result,failures,branchHead:head,
         headMoved:head===null?null:head!==row.sha,...(head===null?{headMovedReason:headError??'unknown'}:{}),
-        partial:deadline.partial.length?deadline.partial:undefined};
+        partial:deadline.partial.length?deadline.partial:undefined,
+        waitedMs,...(waitError?{waitError}:{}),
+        ...(result.state==='PENDING'?{next:'Vuelve a llamar zana_checks_status con waitSeconds: 30: el servidor espera y re-consulta solo.'}:{})};
     },
   };
 }

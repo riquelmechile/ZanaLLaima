@@ -167,7 +167,8 @@ export function createGitHubPolicy({deps,config,catalog=CATALOG}){
     if(!ctx)return deny('UNKNOWN_MISSION','no active remote mission '+missionId);
     if(ctx.status!=='ACTIVE')return deny('MISSION_NOT_ACTIVE','mission '+missionId+' is '+ctx.status);
     if(ctx.reviewer)return deny('REVIEWER_READ_ONLY','this session reviews mission '+missionId+' and cannot write in it');
-    if(!ctx.runningForSession)return deny('NO_RUNNING_UNIT','this session holds no RUNNING unit of mission '+missionId);
+    // noUnitHint (vía rápida): el servidor ya intentó arrancar o renovar la unidad y dice qué hacer.
+    if(!ctx.runningForSession)return deny('NO_RUNNING_UNIT','this session holds no RUNNING unit of mission '+missionId+(ctx.noUnitHint?'; '+ctx.noUnitHint:''));
     if(!same(args.owner,ctx.repo.split('/')[0])||!same(args.repo,ctx.repo.split('/')[1]))
       return deny('OUTSIDE_MISSION_REPO','writes only in '+ctx.repo);
     if(!validRefName(ctx.branch))return deny('OUTSIDE_MISSION_BRANCH','invalid mission branch');

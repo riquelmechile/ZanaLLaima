@@ -243,6 +243,12 @@ export class GitHubApi{
     const data=await this.request('GET',repoPath(repo)+'/actions/runs?per_page=50&head_sha='+sha(commit));
     return Array.isArray(data?.workflow_runs)?data.workflow_runs:[];
   }
+  // Cuántos workflows de Actions tiene el repo (per_page=1: solo interesa total_count).
+  async workflowCount(repo){
+    const total=(await this.request('GET',repoPath(repo)+'/actions/workflows?per_page=1'))?.total_count;
+    if(!Number.isSafeInteger(total)||total<0)throw new GitHubApiError(502,'Unreadable workflow count');
+    return total;
+  }
   async runJobs(repo,runId){
     const data=await this.request('GET',repoPath(repo)+'/actions/runs/'+positive(runId)+'/jobs?per_page=100');
     return Array.isArray(data?.jobs)?data.jobs:[];

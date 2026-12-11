@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
-import {remoteFixture} from './helpers/remote-fixture.mjs';
+import {remoteFixture,exhaustReminders} from './helpers/remote-fixture.mjs';
 import {remoteWrite,remoteRead} from '../src/store.mjs';
 import {queueEvent,REVIEW_EVENT,REVIEW_DONE_EVENT} from '../src/mcp-events.mjs';
 
@@ -41,11 +41,12 @@ test('pedir una revisión avisa al monitor suscrito y la ejecución despertada r
     assert.ok(!JSON.stringify(sent[0]).includes(r.ticket),'el código ZR- nunca sale del servidor');
     // La sesión autora no puede reclamar, ni con el id ni sin argumentos.
     assert.match((await t.f.call('zana_review_claim',{ticket:ticketId},author.session)).error,/AUTHOR_SESSION/);
-    assert.match((await t.f.call('zana_review_claim',{},author.session)).error,/NO_PENDING_REVIEW|AUTHOR_SESSION/);
+    // Sin nada que reclamar no hay error: la ejecución termina sin inventar trabajo.
+    assert.deepEqual((await t.f.call('zana_review_claim',{},author.session)),{claimed:false,reason:'NO_PENDING_REVIEW',hint:'no hay tickets abiertos; termina sin inventar trabajo'});
     // Otro cliente OAuth no reclama por id: para él ese ticket no existe.
     const stranger=await t.f.session('zana-chatgpt','zc_other');
     assert.match((await t.f.call('zana_review_claim',{ticket:ticketId},stranger)).error,/TICKET_NOT_FOUND/);
-    assert.match((await t.f.call('zana_review_claim',{},stranger)).error,/NO_PENDING_REVIEW/);
+    assert.equal((await t.f.call('zana_review_claim',{},stranger)).reason,'NO_PENDING_REVIEW');
     // La ejecución despertada: sesión nueva del mismo cliente, sin el código.
     const woken=await t.f.session('zana-chatgpt',author.session.clientId);
     const claimed=await t.f.call('zana_review_claim',{},woken);
@@ -54,9 +55,11 @@ test('pedir una revisión avisa al monitor suscrito y la ejecución despertada r
     const page=await t.f.call('zana_review_diff',{ticket:ticketId,page:0},woken);
     assert.ok(!page.error,'la sesión revisora lee el diff con el id');
     assert.match((await t.f.call('zana_review_diff',{ticket:ticketId,page:0},stranger)).error,/NOT_REVIEWER/);
-    assert.match((await t.f.call('zana_review_claim',{},await t.f.session('zana-chatgpt',author.session.clientId))).error,/NO_PENDING_REVIEW/);
+    assert.equal((await t.f.call('zana_review_claim',{},await t.f.session('zana-chatgpt',author.session.clientId))).claimed,false);
     const health=await t.f.runtime.health();
-    assert.deepEqual(health.events,{subscriptions:1,pending:0,accepted:1,failed:0});
+    assert.deepEqual(health.events,{subscriptions:1,pending:0,accepted:1,failed:0,undelivered:0,graced:0,
+      missing:[REVIEW_DONE_EVENT,'zana.project.milestone_done','zana.project.ready_to_deliver']});
+    assert.ok(!health.problems.length,'los monitores que faltan son informativos, no un problema');
   }finally{await t.f.cleanup();}
 });
 
@@ -117,6 +120,7 @@ test('adopt expira de forma perezosa un ticket OPEN vencido',async()=>{
     assert.ok(req.ticket);
     await remoteWrite(db=>db.prepare('UPDATE review_tickets SET expires_at=? WHERE mission_id=?')
       .run(new Date(Date.now()-60_000).toISOString(),missionId));
+    await exhaustReminders(); // sin recordatorios pendientes, el OPEN vencido es EXPIRED
     const session=await t.f.session('zana-chatgpt',ready.author.clientId);
     const result=await t.f.call('zana_mission_adopt',{missionId},session);
     assert.equal(result.adopted,true,JSON.stringify(result));
@@ -266,8 +270,9 @@ test('finalize revierte un encolado parcial sin perder la finalización',async()
     });
     const done=await t.f.call('zana_review_finalize',{ticket:req.ticket,execution:'SEQUENTIAL_SAME_CONVERSATION'},reviewer);
     assert.equal(done.state,'FINALIZED',JSON.stringify(done));
-    const queued=await remoteRead(db=>db.prepare("SELECT COUNT(*) count FROM metadata WHERE key LIKE 'zana:evout:%' AND value LIKE ?")
-      .get('%'+ticketId+'%').count);
+    // El review.ready de este ticket quedó guardado (no había monitor revisor): solo se cuenta el review.done.
+    const queued=await remoteRead(db=>db.prepare("SELECT value FROM metadata WHERE key LIKE 'zana:evout:%' AND value LIKE ?")
+      .all('%'+ticketId+'%').filter(row=>JSON.parse(row.value).name===REVIEW_DONE_EVENT).length);
     assert.equal(queued,0,'quedó la primera escritura parcial de events.queue');
   }finally{await t.f.cleanup();}
 });

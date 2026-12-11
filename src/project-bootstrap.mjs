@@ -1,7 +1,7 @@
 // Bootstrap administrativo, inyectable en el backend; no es una herramienta MCP.
 // Ninguna afirmación del modelo autoriza una creación ni un reintento incierto.
 import {createHash,randomUUID} from 'node:crypto';
-import {draftProjectPlan} from './project-discovery.mjs';
+import {draftProjectPlan,NOTICE_KEYS} from './project-discovery.mjs';
 
 const REPO_PART=/^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?$/;
 const SHA=/^[0-9a-f]{64}$/;
@@ -14,7 +14,13 @@ const validPart=value=>typeof value==='string'&&REPO_PART.test(value)&&!['.','..
 // Forma canónica del plan: la que produce draftProjectPlan con el mismo
 // contenido. El digest se calcula sobre ella, así que es la única que se guarda
 // y se muestra; valida de paso que el digest declarado corresponda.
-export function canonicalPlan(plan){
+// El borrador tolerante de zana_project_plan_draft puede traer claves de aviso
+// (ignoredFields, normalized, truncated): no son del plan ni entran al digest, así
+// que se quitan antes de validar. Cualquier otra clave de más sigue siendo INVALID_PLAN.
+export function canonicalPlan(input){
+  // Solo sobre un objeto plano: lo que no lo es pasa tal cual y lo rechaza `own`.
+  const plan=own(input,Object.keys(input??{}))&&NOTICE_KEYS.some(k=>Object.hasOwn(input,k))
+    ?Object.fromEntries(Object.entries(input).filter(([k])=>!NOTICE_KEYS.includes(k))):input;
   if(!own(plan,['schema','brief','alternatives','selectedId','milestones','digest','approval'])||
     plan.schema!=='zana.project-plan.v1'||!SHA.test(plan.digest)||plan.approval!=='PENDING_AUTHENTICATED_USER')
     fail('INVALID_PLAN','Se requiere un plan Discovery íntegro y sin aprobación declarada');

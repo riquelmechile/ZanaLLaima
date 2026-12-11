@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
-import {remoteFixture,sleep} from './helpers/remote-fixture.mjs';
+import {remoteFixture as baseFixture,sleep,exhaustReminders} from './helpers/remote-fixture.mjs';
 import {remoteRead,remoteWrite,readState,transact,backupState,restoreBackup} from '../src/store.mjs';
 import {createHttpServer,httpSettings} from '../src/http.mjs';
 import {REVIEW_DONE_EVENT} from '../src/mcp-events.mjs';
@@ -9,6 +9,17 @@ import {effectiveReviewRounds} from '../src/remote-review.mjs';
 import {makePlan} from './helpers/plan-fixture.mjs';
 import {loadRun} from '../src/project-run-store.mjs';
 const old='2000-01-01T00:00:00.000Z';
+// Este archivo fija el vencimiento final (EXPIRED/ABANDONED): cada ticket nace con los recordatorios
+// de un OPEN sin reclamar ya agotados. Los recordatorios se prueban en tests/review-fast-path.test.mjs.
+const remoteFixture=async options=>{
+  const f=await baseFixture(options),call=f.call;
+  f.call=async(name,args,s)=>{
+    const r=await call(name,args,s);
+    if(name==='zana_review_request')await exhaustReminders();
+    return r;
+  };
+  return f;
+};
 const SECRET='whsec_'+Buffer.alloc(32,7).toString('base64');
 const rows=()=>remoteRead(db=>db.prepare('SELECT * FROM review_tickets ORDER BY rowid').all());
 const state=()=>readState();
@@ -94,6 +105,7 @@ test('F1 CLAIMED sin veredicto: ABANDONED devuelve ronda y avisa, con veredicto 
 test('F1: máximo cinco tickets terminales descontados sin modificar reviewCount',async()=>{
   const f=await remoteFixture();
   try{
+    f.spec.budget={maxReviewRounds:5}; // 0.11: el init sin budget usa 8 rondas; estas cuentas son con 5
     const ready=await f.authorReady();
     for(let n=1;n<=10;n++){
       const id=await newTicket(f,ready);
@@ -133,6 +145,7 @@ test('F1: barrido periódico sin consultas vence CLAIMED y reduce /health staleT
 test('F2: solicitud perezosa consume ronda efectiva y entrega EXPIRED en webhook',async()=>{
   const {posts,options}=donePosts(),f=await remoteFixture(options);
   try{
+    f.spec.budget={maxReviewRounds:5}; // 0.11: el init sin budget usa 8 rondas; estas cuentas son con 5
     const ready=await f.authorReady();
     await subscribeDone(f,ready.author.clientId);
     const id=await newTicket(f,ready);
@@ -253,6 +266,7 @@ test('F1: veredicto, github_review_id o status_posted no descuentan en SQLite',a
   for(const flag of ["verdict='APPROVE'","github_review_id=1","status_posted=1"]){
     const f=await remoteFixture();
     try{
+      f.spec.budget={maxReviewRounds:5}; // 0.11: el init sin budget usa 8 rondas; estas cuentas son con 5
       const ready=await f.authorReady(),id=await newTicket(f,ready);
       await remoteWrite(db=>db.prepare("UPDATE review_tickets SET state='EXPIRED',"+flag+" WHERE ticket_id=?").run(id));
       await transact(m=>{m.reviewCount=m.budget.maxReviewRounds;m.revision++;return m;});
@@ -405,7 +419,8 @@ test('F1: SAVEPOINT revierte fila parcial del outbox aunque la cola relance erro
     assert.equal((await rows())[0].state,'EXPIRED');
     f.runtime.events.queue=original;
     await f.runtime.events.flush();
-    assert.equal(await remoteRead(db=>db.prepare("SELECT COUNT(*) AS n FROM metadata WHERE key LIKE 'zana:evout:%'").get().n),0);
+    // El review.ready sin monitor queda guardado (UNDELIVERED): aquí importa solo la fila parcial de review.done.
+    assert.equal(await remoteRead(db=>db.prepare("SELECT COUNT(*) AS n FROM metadata WHERE key LIKE 'zana:evout:%' AND value LIKE '%zana.review.done%'").get().n),0);
     assert.equal(posts.filter(p=>p.msg.name===REVIEW_DONE_EVENT).length,0);
   }finally{f.runtime.events.queue=original;await f.cleanup();}
 });
@@ -448,6 +463,7 @@ test('F1: ausencia de transacción relanza error original antes de ROLLBACK TO s
 test('F1: zana_correction_start usa rondas efectivas y acredita EXPIRED sin veredicto',async()=>{
   const f=await remoteFixture();
   try{
+    f.spec.budget={maxReviewRounds:5}; // 0.11: el init sin budget usa 8 rondas; estas cuentas son con 5
     const ready=await f.authorReady();
     const expiredId=await newTicket(f,ready);
     await expireTicket(f,expiredId);

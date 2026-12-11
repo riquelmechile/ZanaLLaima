@@ -12,6 +12,8 @@ import {UNTESTED_REASON} from './checks.mjs';
 import {budgetOf} from './budget.mjs';
 import {redactText,envSecrets} from './redact.mjs';
 import {lineBudget,lineLimit,EXTEND_MAX,excluded,isTestPath,correctionLimit} from './line-budget.mjs';
+// Vía rápida de zana_review_request: completar la unidad de código con checks verdes.
+import {completeUnit} from './core.mjs';
 
 export const LENSES=Object.freeze(['risk','readability','reliability','resilience']);
 export const SEVERITIES=Object.freeze(['BLOCKER','CRITICAL','WARNING','SUGGESTION']);
@@ -25,6 +27,15 @@ const MAX_BODY=60_000;
 export const DIFF_PAGE_BYTES=60_000;
 const TERMINAL=['FINALIZED','STALE_SHA','EXPIRED','ABANDONED'];
 const LIVE="state IN ('OPEN','CLAIMED','FINALIZING')";
+// Avisos repetidos de un ticket (recordatorios de un OPEN sin reclamar y liberaciones de un claim
+// ocioso): un solo contador por ticket en metadata, que además numera el aviso (reminder de queueEvent).
+export const MAX_REMINDERS=16;
+export const REMIND_KEY='zana:review-remind:';
+const NEW_REVIEWER='abre una conversación nueva dedicada solo a revisar y reclama allí';
+export const CLAIM_PROCEDURE='1) Lee TODAS las páginas del diff con zana_review_diff (page 0 a totalPages-1). '+
+  '2) Aplica los 4 lentes (risk, readability, reliability, resilience) con la skill zana-4r: es una sola skill, no cargues otras. '+
+  '3) UNA llamada zana_review_finalize con ticket, execution (lo que de verdad ocurrió) y lenses[4], cada uno {lens,findings,evidence}. '+
+  'No corrijas código ni inventes evidencia.';
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const B32='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 export function ticketCode(bytes=randomBytes(16)){
@@ -169,7 +180,11 @@ export function effectiveReviewRounds(reviewCount,tickets){
     t.verdict==null&&t.github_review_id==null&&!t.status_posted).length;
   return Math.max(0,reviewCount-Math.min(5,refundable));
 }
-export function createReview({github,reviewerGithub,config,checks,remoteWrite,remoteRead,transact,missionContext,events=null}){
+export function createReview({github,reviewerGithub,config,checks,remoteWrite,remoteRead,transact,missionContext,events=null,
+  // Espera y reloj del sondeo de checks de request(); los tests los inyectan para no dormir.
+  pollSleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),pollNow=Date.now,
+  // Helper del runtime (src/remote.mjs) que renueva o retoma la unidad de código de la sesión autora.
+  ensureAuthorUnit=null}){
   const {exclusive}=makeExclusive();
   const pageCache=new Map();
   // Un ticket se nombra por su código ZR- (la conversación revisora manual) o
@@ -188,37 +203,115 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
   const hasBlocking=(db,ticketId)=>lensRows(db,ticketId).some(l=>blocking(l.findings));
   const sameShaBlocker=(db,missionId,sha)=>db.prepare('SELECT * FROM review_tickets WHERE mission_id=? AND sha=? AND operator_released=0')
     .all(missionId,sha).find(t=>t.verdict==='REQUEST_CHANGES'||hasBlocking(db,t.ticket_id))?.ticket_id??null;
+  // Ronda efectiva vista desde los tickets (cada ticket emitido suma una; los vencidos sin veredicto se descuentan).
+  const roundOf=(db,missionId)=>{
+    const all=db.prepare('SELECT state,verdict,github_review_id,status_posted FROM review_tickets WHERE mission_id=?').all(missionId);
+    return effectiveReviewRounds(all.length,all);
+  };
   const roundsUsedIn=(db,mission)=>effectiveReviewRounds(mission.reviewCount,
     db.prepare('SELECT state,verdict,github_review_id,status_posted FROM review_tickets WHERE mission_id=?').all(mission.id));
+  const reminders=(db,id)=>Math.trunc(Number(db.prepare('SELECT value FROM metadata WHERE key=?').get(REMIND_KEY+id)?.value))||0;
+  const setReminders=(db,id,n)=>db.prepare('INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(REMIND_KEY+id,String(n));
+  // Encola un aviso en la transacción actual; un fallo de la cola no deshace la transición del ticket.
+  function queueSafe(db,label,args){
+    db.exec('SAVEPOINT '+label);
+    try{
+      const n=events.queue(db,args);
+      db.exec('RELEASE '+label);
+      return n;
+    }catch(error){
+      if(!db.isTransaction)throw error;
+      db.exec('ROLLBACK TO '+label);db.exec('RELEASE '+label);
+      console.error(label.toUpperCase()+'_QUEUE_FAILED',error?.code??'UNKNOWN',args.ticketId);
+      return 0;
+    }
+  }
+  // Actividad de la revisora (claim, diff, lente, finalize): updated_at del ticket que tiene reclamado.
+  // Se anota ANTES del barrido de la misma llamada, que si no soltaría un claim que acaba de dar señales de vida.
+  const touch=(db,t,session)=>{
+    if(t?.state==='CLAIMED'&&t.reviewer_session===session.sessionId)
+      db.prepare('UPDATE review_tickets SET updated_at=? WHERE ticket_id=?').run(nowIso(),t.ticket_id);
+  };
+  const notClaimed=t=>fail('TICKET_NOT_CLAIMED','ticket is '+t.state+
+    '; si está OPEN el claim se liberó por inactividad: llama zana_review_claim otra vez, relee el diff y finaliza; en otro estado, termina');
+  // Barrido de tickets (cada minuto desde src/http.mjs y, perezoso, al entrar a cada tool de revisión).
   // Una transición terminal se graba en SQLite; las rondas efectivas se derivan de tickets.
   function expire(db,now=Date.now(),notify=true){
     const at=new Date(now).toISOString(),cutoff=new Date(now-config.claimTtlMinutes*60_000).toISOString();
+    const extended=new Date(now+config.reviewRemindMinutes*60_000).toISOString();
+    const activeMission=id=>db.prepare('SELECT lifecycle FROM active_mission WHERE slot=1 AND id=?').get(id)?.lifecycle==='ACTIVE';
+    const wake=(t,label,n)=>events?queueSafe(db,label,{clientId:t.author_client,ticketId:t.ticket_id,reminder:n}):0;
+    let expired=0,queued=0,released=0,reminded=0;
+    // (a) Claim ocioso: la conversación revisora murió. La marca de actividad es updated_at del ticket
+    // (claim, diff, lente y finalize la renuevan) y, si la sesión sigue llamando otras tools, su last_seen_at.
+    // El ticket vuelve a OPEN sin gastar ronda y cualquier sesión revisora válida lo reclama: se borran las
+    // páginas leídas y los lentes de ese claim. reviewer_session y claimed_at quedan como "último claim"
+    // hasta el próximo: la sesión liberada sigue en solo lectura sobre la misión (sessionReviews) y un
+    // monitor no pierde su claim previo (reviewerMonitorStatus). No se libera con un lente bloqueante
+    // enviado (esperar no lava un BLOCKER/CRITICAL: sigue el camino de siempre, ABANDONED al vencer el
+    // claim), con la misión inactiva ni con los avisos agotados.
+    if(config.reviewClaimIdleMinutes>0){
+      const idle=new Date(now-config.reviewClaimIdleMinutes*60_000).toISOString();
+      const stuck=db.prepare("SELECT * FROM review_tickets t WHERE state='CLAIMED' AND updated_at<=? AND verdict IS NULL AND github_review_id IS NULL AND status_posted=0"+
+        ' AND NOT EXISTS (SELECT 1 FROM remote_sessions s WHERE s.session_id=t.reviewer_session AND s.last_seen_at>?)').all(idle,idle);
+      for(const t of stuck){
+        const n=reminders(db,t.ticket_id);
+        if(n>=MAX_REMINDERS||!activeMission(t.mission_id)||hasBlocking(db,t.ticket_id))continue;
+        db.prepare("UPDATE review_tickets SET state='OPEN',expires_at=MAX(expires_at,?),updated_at=? WHERE ticket_id=?")
+          .run(extended,at,t.ticket_id);
+        db.prepare('UPDATE review_diff_pages SET read_at=NULL WHERE ticket_id=?').run(t.ticket_id);
+        db.prepare('DELETE FROM review_receipts WHERE review_id=?').run(t.ticket_id);
+        setReminders(db,t.ticket_id,n+1);
+        writeAudit(db,{caller:{host:'zana-review',sessionId:t.reviewer_session},tool:'remote-ticket-release',missionId:t.mission_id,
+          outcome:'RELEASED',args:{ticketId:t.ticket_id},
+          detail:{previousState:'CLAIMED',sha:t.sha,idleMinutes:config.reviewClaimIdleMinutes,lastActivity:t.updated_at,reminder:n+1},category:'review'});
+        released++;
+        queued+=wake(t,'review_release_event',n+1);
+      }
+    }
     const due=db.prepare("SELECT * FROM review_tickets WHERE ((state='OPEN' AND expires_at<=?) OR (state IN ('CLAIMED','FINALIZING') AND claimed_at<=?))")
       .all(at,cutoff);
-    let expired=0,queued=0;
     for(const t of due){
+      // (b) OPEN sin reclamar con la misión activa: en vez de vencer, se extiende y se vuelve a avisar
+      // (el aviso anterior pudo perderse), hasta MAX_REMINDERS; agotados, EXPIRED como siempre.
+      const n=t.state==='OPEN'?reminders(db,t.ticket_id):MAX_REMINDERS;
+      if(n<MAX_REMINDERS&&activeMission(t.mission_id)){
+        db.prepare('UPDATE review_tickets SET expires_at=?,updated_at=? WHERE ticket_id=?').run(extended,at,t.ticket_id);
+        setReminders(db,t.ticket_id,n+1);
+        reminded++;
+        queued+=wake(t,'review_remind_event',n+1);
+        continue;
+      }
       const next=t.state==='OPEN'?'EXPIRED':'ABANDONED';
       if(!db.prepare("UPDATE review_tickets SET state=?,updated_at=? WHERE ticket_id=? AND state=?")
         .run(next,at,t.ticket_id,t.state).changes)continue;
       expired++;
       if(!notify||t.verdict!==null||t.github_review_id!==null||t.status_posted)continue;
-      const active=db.prepare('SELECT lifecycle FROM active_mission WHERE slot=1 AND id=?').get(t.mission_id);
-      if(active?.lifecycle!=='ACTIVE'||!events)continue;
-      db.exec('SAVEPOINT review_expired_event');
-      try{
-        queued+=events.queue(db,{clientId:t.author_client,ticketId:t.ticket_id,
-          name:'zana.review.done',data:{ticketId:t.ticket_id,verdict:'EXPIRED'}});
-        db.exec('RELEASE review_expired_event');
-      }catch(error){
-        if(!db.isTransaction)throw error;
-        db.exec('ROLLBACK TO review_expired_event');db.exec('RELEASE review_expired_event');
-        console.error('REVIEW_EXPIRED_EVENT_QUEUE_FAILED',error?.code??'UNKNOWN',t.ticket_id);
-      }
+      if(!activeMission(t.mission_id)||!events)continue;
+      queued+=queueSafe(db,'review_expired_event',{clientId:t.author_client,ticketId:t.ticket_id,
+        name:'zana.review.done',data:{ticketId:t.ticket_id,verdict:'EXPIRED'}});
     }
+    // Los contadores de tickets que ya no están vivos no se guardan.
+    if(expired)db.prepare("DELETE FROM metadata WHERE key LIKE '"+REMIND_KEY+"%' AND substr(key,"+(REMIND_KEY.length+1)+") NOT IN (SELECT ticket_id FROM review_tickets WHERE "+LIVE+')').run();
     // Encolar en la transacción actual; entregar al salir de ella, sin bloquear la tool.
     if(queued&&events)queueMicrotask(()=>{void events.flush().catch(error=>console.error('REVIEW_EXPIRED_EVENT_FLUSH_FAILED',error?.code??'UNKNOWN'));});
-    return {expired,queued};
+    return {expired,queued,released,reminded};
   }
+  // Un lente ya validado (validateLens), tal como se guarda: un PREEXISTING sin prueba válida, o en
+  // un archivo que el PR toca (o sin la lista de archivos, o truncada), queda como UNKNOWN: bloquea.
+  // Lo usan zana_review_lens_submit y zana_review_finalize con lenses: las mismas reglas.
+  const cleanLens=(t,{lens,findings,evidence})=>{
+    const originDowngraded=[],touched=storedTouched(t.line_budget);
+    const clean=findings.map((f,i)=>{
+      const keep=f.origin!=='PREEXISTING'||(validProof(f.proof)&&!inTouchedFile(touched,f.location));
+      if(!keep)originDowngraded.push(i);
+      return {severity:f.severity,location:f.location,evidence:f.evidence,...(f.title?{title:f.title}:{}),
+        origin:keep?f.origin:'UNKNOWN',...(f.proof!==undefined?{proof:f.proof}:{})};
+    });
+    return {lens,findings:clean,evidence,originDowngraded,hash:lensDigest({ticketId:t.ticket_id,sha:t.sha,lens,findings:clean,evidence})};
+  };
+  const saveLens=(db,t,l)=>db.prepare('INSERT INTO review_receipts(review_id,lens_id,token,result,created_at) VALUES(?,?,?,?,?)')
+    .run(t.ticket_id,l.lens,l.hash,JSON.stringify({findings:l.findings,evidence:l.evidence,submittedAt:nowIso()}),nowIso());
   const missionLock=id=>'mission:'+id;
   // The authoritative publication check: still FINALIZING by this reviewer and
   // the current (latest, not superseded) ticket of its mission.
@@ -293,13 +386,41 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
       return result;
     },
     async request(missionId,session){
+      const startedAt=pollNow();
       const ctx=await missionContext(missionId,session.sessionId,{write:true});
       const pull=await missionPull(github,ctx);
-      if(!pull||pull.state!=='open')fail('NO_PULL_REQUEST','open a pull request from '+ctx.branch+' to '+ctx.base+' first');
+      if(!pull||pull.state!=='open')fail('NO_PULL_REQUEST','no hay un PR abierto de '+ctx.branch+' hacia '+ctx.base+
+        ': abre el PR con create_pull_request (head '+ctx.branch+', base '+ctx.base+') y vuelve a llamar zana_review_request');
       if(pull.draft===true)fail('PULL_REQUEST_DRAFT','el PR #'+pull.number+' está en borrador: no se puede mergear y ZanaLLaima no puede cambiar ese estado; pídele al usuario que lo marque listo para revisión');
       const sha=String(pull.head?.sha??'');
-      const verdict=await checks.verdict(ctx.repo,sha);
-      if(verdict.state!=='SUCCESS')fail('CHECKS_NOT_GREEN','checks on '+sha+' are '+verdict.state+why(verdict));
+      let verdict=await checks.verdict(ctx.repo,sha);
+      // Vía rápida: el servidor inicia los checks del head (checks.start, sin duplicar su lógica)
+      // y los espera un rato. Sin verde no hay ticket, y esa respuesta no gasta ronda de revisión.
+      const again='vuelve a llamar zana_review_request';
+      let checkId=await remoteRead(db=>db.prepare('SELECT check_id FROM remote_checks WHERE mission_id=? AND sha=? ORDER BY created_at DESC,rowid DESC LIMIT 1')
+        .get(missionId,sha)?.check_id??null);
+      if(verdict.state==='PENDING'&&!checkId){
+        const started=await checks.start(missionId,session);
+        // La rama se movió entre leer el PR y despachar: los checks corren sobre el head nuevo.
+        if(started.sha!==sha)return {ticket:null,state:'CHECKS_PENDING',checkId:started.checkId,sha:started.sha,retryAfterSeconds:20,hint:again};
+        checkId=started.checkId;
+      }
+      // Sondeo cada 5 s, hasta 30 s y nunca más allá del deadline de la tool menos un margen para medir y emitir.
+      const pollEnd=Math.min(pollNow()+30_000,startedAt+config.toolDeadlineMs-10_000);
+      for(let tries=0;tries<6&&verdict.state==='PENDING'&&pollNow()+5_000<=pollEnd;tries++){
+        await pollSleep(5_000);
+        verdict=await checks.verdict(ctx.repo,sha);
+      }
+      if(verdict.state==='PENDING')return {ticket:null,state:'CHECKS_PENDING',checkId,sha,retryAfterSeconds:20,
+        ...(verdict.untested?{note:UNTESTED_REASON}:{}),hint:again};
+      if(verdict.state!=='SUCCESS'){
+        // logTail de los jobs fallidos, tal como lo entrega checks.status; sin checkId, solo nombre y URL.
+        const failures=checkId?(await checks.status(checkId)).failures:
+          verdict.runs.filter(r=>r.status==='completed'&&!['success','neutral','skipped'].includes(r.conclusion))
+            .map(r=>({name:r.name,url:r.url,logTail:['(sin log: ningún zana_checks_start registró este SHA; usa zana_checks_start y zana_checks_status)']}));
+        return {ticket:null,state:'CHECKS_FAILED',checkId,sha,failures,
+          hint:'lee logTail, corrige con un commit por job y '+again+'; si el mismo job falla dos veces, para y avisa al usuario'};
+      }
       // Size limits before the ticket: the diff cap has no exception; the line
       // budget can only be raised with zana_budget_extend (user's yes).
       const measured=await fetchPages(ctx.repo,ctx.base,sha);
@@ -349,16 +470,29 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
       }
       const code=ticketCode(),ticketId=randomUUID();
       let expiresAt;
-      let superseded=[],eventsQueued=0;
+      let superseded=[],eventsQueued=0,completedUnits=[];
+      // Lease vigente antes de completar: el helper del runtime lo renueva o retoma la unidad (corre
+      // su propia transacción, por eso va fuera del lock). No arranca unidades PENDING.
+      const ensured=ensureAuthorUnit?await ensureAuthorUnit(session,missionId,{tool:'zana_review_request',start:false}):null;
       // Superseding tickets and publishing a review are serialized per mission,
       // so a finalize never publishes for a ticket replaced meanwhile.
       await exclusive(missionLock(missionId),()=>transact((mission,txc)=>{
         const db=txc.db;
         if(!mission||mission.id!==missionId)fail('MISSION_NOT_ACTIVE','mission '+missionId+' is not the active mission');
-        // W3 order: the code unit is completed (green checks on the head) before the ticket.
+        // Orden W3: la unidad de código queda completa (checks verdes sobre el head) antes del ticket.
+        // Vía rápida: la completa el servidor en esta misma transacción; si el ticket no sale, nada cambia.
         const codeUnits=remoteMission(db,missionId).codeUnits;
-        const running=mission.units.filter(u=>codeUnits.includes(u.id)&&u.status==='RUNNING').map(u=>u.id);
-        if(running.length)fail('UNIT_STILL_RUNNING','complete '+running.join(', ')+' with zana_complete_unit (green checks on the head) before asking for a ticket; if its lease expired: zana_recover_expired → zana_unit_retry → zana_start_batch');
+        const running=mission.units.filter(u=>codeUnits.includes(u.id)&&u.status==='RUNNING');
+        // vía rápida: ver ensureAuthorUnit (arriba ya renovó el lease propio o retomó la unidad sin lease
+        // vigente). Aquí solo se completa lo que ESTA sesión tiene con lease vigente: nunca trabajo ajeno.
+        const stuck=running.filter(u=>u.run.sessionId!==session.sessionId||!(Date.parse(u.run.expiresAt)>Date.now()));
+        if(stuck.length)fail('UNIT_STILL_RUNNING',stuck.map(u=>u.id).join(', ')+' sigue RUNNING y esta sesión no la puede completar'+
+          (ensured?.reason?' ('+ensured.reason+')':'')+': pide el ticket desde la conversación que la tiene o adopta la misión con zana_mission_adopt; '+
+          'si su lease venció: zana_recover_expired → zana_unit_retry → zana_start_batch');
+        for(const u of running)completeUnit(mission,u.id,u.run.token,{success:true,
+          summary:'Completada por zana_review_request: checks verdes sobre '+sha.slice(0,7),
+          evidence:[sha,...(checkId?[checkId]:[])]},u.run.leaseGeneration,null);
+        completedUnits=running.map(u=>u.id);
         expire(db);
         if((correctionPrev(db,missionId)?.ticket_id??null)!==(prev?.ticket_id??null))
           fail('CORRECTION_UNMEASURED','la ronda de revisión cambió mientras se medía; vuelve a pedir el ticket');
@@ -395,40 +529,54 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
         wake:{eventsQueued},
         message:'Revisa el ticket '+code+' con ZanaLLaima',
         instructions:(eventsQueued?'Se avisó al monitor suscrito para que una ejecución nueva reclame este ticket. Si no lo reclama, entrega':'Entrega')+
-          ' este mensaje exacto al usuario para que lo pegue en una conversación NUEVA. Esta sesión no puede reclamarlo.'};
+          ' este mensaje exacto al usuario para que lo pegue en una conversación NUEVA. Esta sesión no puede reclamarlo.',
+        ...(completedUnits.length?{completedUnits}:{}),
+        next:'La revisión corre en otra conversación o en el monitor revisor; esta sesión no la hace. Cuando termine: zana_merge si fue APPROVE, zana_correction_start si pidió cambios.'};
     },
     async claim(code,session){
       const claimed=await remoteWrite(db=>{
+        const byCode=typeof code==='string'&&CODE.test(code);
+        // El ticket que esta sesión ya tiene reclamado: el que nombra o, sin argumentos, el más antiguo de la misión activa.
+        const held=()=>code===undefined?db.prepare("SELECT * FROM review_tickets WHERE state='CLAIMED' AND reviewer_session=?"+
+          " AND mission_id IN (SELECT id FROM active_mission WHERE slot=1 AND lifecycle='ACTIVE') ORDER BY claimed_at LIMIT 1")
+          .get(session.sessionId):ticketBy(db,code);
+        const own=t=>t?.state==='CLAIMED'&&t.reviewer_session===session.sessionId;
+        touch(db,held(),session);
         expire(db);
+        // Claim repetido de la MISMA sesión: la misma respuesta con already:true, no un error.
+        const mine=held();
+        if(own(mine))return {ticket:mine,already:true,round:roundOf(db,mine.mission_id)};
         // Sin código: la ejecución que despertó con el aviso. Solo ve tickets
         // de su propio cliente OAuth; para cualquier otro, ese ticket no existe.
-        const byCode=typeof code==='string'&&CODE.test(code);
         const t=code===undefined?db.prepare("SELECT * FROM review_tickets WHERE state='OPEN' AND author_client=? AND author_session<>? ORDER BY created_at LIMIT 1")
-          .get(session.clientId??'',session.sessionId):ticketBy(db,code);
-        if(!t)return {error:['NO_PENDING_REVIEW','no open review ticket of this account to claim']};
+          .get(session.clientId??'',session.sessionId):mine;
+        // Nada pendiente no es un error: la ejecución que despertó termina sin inventar trabajo.
+        if(!t)return {none:true};
         if(!byCode&&t.author_client!==session.clientId)return {error:['TICKET_NOT_FOUND','unknown ticket']};
-        if(t.state==='EXPIRED')return {error:['TICKET_EXPIRED','ticket expired']};
-        if(t.state!=='OPEN')return {error:['TICKET_ALREADY_CLAIMED','ticket already used ('+t.state+')']};
-        if(t.author_session===session.sessionId)return {error:['AUTHOR_SESSION','the author session cannot claim its own ticket']};
+        if(t.state==='EXPIRED')return {error:['TICKET_EXPIRED','ticket expired; pide a la sesión autora un ticket nuevo con zana_review_request']};
+        if(t.state!=='OPEN')return {error:['TICKET_ALREADY_CLAIMED','ticket already used ('+t.state+
+          '): otra sesión lo tiene o ya terminó; no lo revises aquí: llama zana_review_claim sin argumentos para tomar el ticket vigente de la cuenta, o termina']};
+        if(t.author_session===session.sessionId)return {error:['AUTHOR_SESSION','the author session cannot claim its own ticket; '+NEW_REVIEWER]};
         // The reviewer's OAuth client must differ from the requester's and from
         // every client that acted on the mission (creator, unit holders, writers).
         if(config.distinctReviewerClient&&(t.author_client===session.clientId||missionClients(db,t.mission_id).includes(session.clientId)))
           return {error:['SAME_CLIENT','ZANA_DISTINCT_REVIEWER_CLIENT requires another registered OAuth client than any client that acted on the mission']};
         if(sessionWrote(db,session.sessionId,t.mission_id))
-          return {error:['SESSION_WROTE','this session wrote in mission '+t.mission_id]};
+          return {error:['SESSION_WROTE','this session wrote in mission '+t.mission_id+'; '+NEW_REVIEWER]};
         if(sessionIsWriter(db,session.sessionId))
-          return {error:['SESSION_WROTE_ELSEWHERE','esta sesión escribió con ZanaLLaima; abre una conversación nueva para revisar']};
+          return {error:['SESSION_WROTE_ELSEWHERE','esta sesión escribió con ZanaLLaima; '+NEW_REVIEWER]};
         const me=sessionRow(db,session.sessionId);
         if(!me)return {error:['SESSION_UNKNOWN','session not registered']};
         // El monitor permanente reutiliza conversación: si NUNCA escribió ni
         // fue autora de ninguna misión/ticket, no arrastra contexto autoral.
         if(Date.parse(me.created_at)<=Date.parse(t.created_at)&&!sessionIsPureReviewer(db,session.sessionId))
-          return {error:['SESSION_PREDATES_TICKET','this session was created before the ticket; open a new conversation']};
+          return {error:['SESSION_PREDATES_TICKET','this session was created before the ticket; '+NEW_REVIEWER]};
         db.prepare("UPDATE review_tickets SET state='CLAIMED',reviewer_session=?,claimed_at=?,updated_at=? WHERE ticket_id=?")
           .run(session.sessionId,nowIso(),nowIso(),t.ticket_id);
-        return {ticket:t};
+        return {ticket:t,round:roundOf(db,t.mission_id)};
       });
       if(claimed.error)fail(...claimed.error);
+      if(claimed.none)return {claimed:false,reason:'NO_PENDING_REVIEW',hint:'no hay tickets abiertos; termina sin inventar trabajo'};
       const t=claimed.ticket;
       const ctx=await missionContext(t.mission_id,null,{allowInactive:true});
       let manifest=null,manifestError=null,diffBytes=null;
@@ -439,77 +587,106 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
       let budget=null;
       try{budget=t.line_budget?JSON.parse(t.line_budget):null;}catch{budget={error:'UNREADABLE'};}
       if(budget)delete budget.touched;
-      const verdict=await checks.verdict(t.repo,t.sha);
+      // El ticket ya quedó CLAIMED: una lectura de checks que falla no revienta el claim (el reintento
+      // devuelve este mismo claim con already:true y finalize vuelve a leer los checks de todos modos).
+      const verdict=await Promise.resolve().then(()=>checks.verdict(t.repo,t.sha))
+        .catch(error=>({state:'UNKNOWN',error:String(error).slice(0,200)}));
       // The merge-base is a reading aid for PREEXISTING proofs; without it the claim still works.
       const baseSha=await github.mergeBase(t.repo,ctx.base,t.sha).catch(()=>null);
       // Quien reclamó sin el código sigue con el id del ticket en las demás tools.
-      return {ticket:code!==undefined&&CODE.test(code)?code:t.ticket_id,ticketId:t.ticket_id,state:'CLAIMED',missionId:t.mission_id,repo:t.repo,pullNumber:t.pr_number,sha:t.sha,base:ctx.base,baseSha,
+      // Al retomar un claim: qué falta, para no releer ni reenviar lo ya hecho.
+      const progress=claimed.already?await remoteRead(db=>({
+        unread:db.prepare('SELECT page FROM review_diff_pages WHERE ticket_id=? AND read_at IS NULL ORDER BY page').all(t.ticket_id).map(r=>r.page),
+        submitted:lensRows(db,t.ticket_id).map(l=>l.lens)})):null;
+      return {ticket:code!==undefined&&CODE.test(code)?code:t.ticket_id,ticketId:t.ticket_id,state:'CLAIMED',...(progress?{already:true,progress}:{}),
+        missionId:t.mission_id,repo:t.repo,pullNumber:t.pr_number,sha:t.sha,base:ctx.base,baseSha,round:claimed.round,
         spec:{objective:ctx.objective,units:ctx.units},diffManifest:manifest,diffBytes,lineBudget:budget,
         ...(manifestError?{diffManifestError:manifestError+'; zana_review_diff retries'}:{}),checks:verdict,
-        lenses:LENSES,skills:['review-discipline',...LENSES.map(l=>'review-'+l)],
-        instructions:'Load zana-4r. Read EVERY diff page with zana_review_diff (finalize refuses otherwise). One lens per fresh subagent with only spec, diff and checks; this conversation submits each lens once, then finalizes once.'};
+        lenses:LENSES,skill:'zana-4r',procedure:CLAIM_PROCEDURE};
     },
-    async diff({ticket:code,page},session){
-      if(!Number.isSafeInteger(page)||page<0)fail('INVALID_PAGE','page must be an integer >= 0');
-      const t=await remoteWrite(db=>{expire(db);return ticketBy(db,code);});
-      if(t.state!=='CLAIMED')fail('TICKET_NOT_CLAIMED','ticket is '+t.state);
+    // Con `page`, una página. Con `pages` (lista, sin `page`), varias páginas chicas en una llamada:
+    // en orden, las que caben en DIFF_PAGE_BYTES (siempre la primera); el resto vuelve en `deferred`.
+    async diff({ticket:code,page,pages:many},session){
+      const asked=many===undefined?[page]:many;
+      if((page!==undefined&&many!==undefined)||!Array.isArray(asked)||!asked.length||asked.length>50||asked.some(n=>!Number.isSafeInteger(n)||n<0))
+        fail('INVALID_PAGE','page must be an integer >= 0; o pages: lista de 1 a 50 páginas, sin page');
+      const t=await remoteWrite(db=>{touch(db,ticketBy(db,code),session);expire(db);return ticketBy(db,code);});
+      if(t.state!=='CLAIMED')notClaimed(t);
       if(t.reviewer_session!==session.sessionId)fail('NOT_REVIEWER','only the session that claimed the ticket may read its diff');
       const {pages}=await ensureManifest(t);
-      if(page>=pages.length)fail('INVALID_PAGE','page '+page+' does not exist (total '+pages.length+')');
+      const list=[...new Set(asked)],beyond=list.find(n=>n>=pages.length);
+      if(beyond!==undefined)fail('INVALID_PAGE','page '+beyond+' does not exist (total '+pages.length+')');
+      const take=[];
+      for(let k=0,bytes=0;k<list.length;k++){
+        bytes+=Buffer.byteLength(pages[list[k]].text);
+        if(k&&bytes>DIFF_PAGE_BYTES)break;
+        take.push(list[k]);
+      }
       const remaining=await remoteWrite(db=>{
-        db.prepare('UPDATE review_diff_pages SET read_at=COALESCE(read_at,?) WHERE ticket_id=? AND page=?').run(nowIso(),t.ticket_id,page);
+        for(const n of take)db.prepare('UPDATE review_diff_pages SET read_at=COALESCE(read_at,?) WHERE ticket_id=? AND page=?').run(nowIso(),t.ticket_id,n);
         return db.prepare('SELECT page FROM review_diff_pages WHERE ticket_id=? AND read_at IS NULL ORDER BY page').all(t.ticket_id).map(r=>r.page);
       });
-      const p=pages[page];
-      return {ticket:code,page,path:p.path,part:p.part,parts:p.parts,sha256:p.sha256,text:p.text,
+      const view=n=>({page:n,path:pages[n].path,part:pages[n].part,parts:pages[n].parts,sha256:pages[n].sha256,text:pages[n].text});
+      return {ticket:code,...(many===undefined?view(page):{pages:take.map(view),deferred:list.slice(take.length)}),
         unread:remaining,manifest:diffManifest(pages)};
     },
     async lensSubmit({ticket:code,lens,findings,evidence},session){
       validateLens(lens,findings,evidence);
       return remoteWrite(db=>{
+        touch(db,ticketBy(db,code),session);
         expire(db);
         const t=ticketBy(db,code);
-        if(t.state!=='CLAIMED')fail('TICKET_NOT_CLAIMED','ticket is '+t.state);
+        if(t.state!=='CLAIMED')notClaimed(t);
         if(t.reviewer_session!==session.sessionId)fail('NOT_REVIEWER','only the session that claimed the ticket may submit lenses');
         if(db.prepare('SELECT 1 FROM review_receipts WHERE review_id=? AND lens_id=?').get(t.ticket_id,lens))
           fail('LENS_ALREADY_SUBMITTED','lens '+lens+' was already submitted');
-        // Un PREEXISTING sin prueba válida, o en un archivo que el PR toca (o sin la lista
-        // de archivos, o truncada), se guarda como UNKNOWN: bloquea.
-        const originDowngraded=[],touched=storedTouched(t.line_budget);
-        const clean=findings.map((f,i)=>{
-          const keep=f.origin!=='PREEXISTING'||(validProof(f.proof)&&!inTouchedFile(touched,f.location));
-          if(!keep)originDowngraded.push(i);
-          return {severity:f.severity,location:f.location,evidence:f.evidence,...(f.title?{title:f.title}:{}),
-            origin:keep?f.origin:'UNKNOWN',...(f.proof!==undefined?{proof:f.proof}:{})};
-        });
-        const lensHash=lensDigest({ticketId:t.ticket_id,sha:t.sha,lens,findings:clean,evidence});
-        db.prepare('INSERT INTO review_receipts(review_id,lens_id,token,result,created_at) VALUES(?,?,?,?,?)')
-          .run(t.ticket_id,lens,lensHash,JSON.stringify({findings:clean,evidence,submittedAt:nowIso()}),nowIso());
+        const stored=cleanLens(t,{lens,findings,evidence});
+        saveLens(db,t,stored);
         const done=db.prepare('SELECT lens_id FROM review_receipts WHERE review_id=?').all(t.ticket_id).map(r=>r.lens_id);
-        return {ticket:code,lens,hash:lensHash,blocking:blocking(clean),originDowngraded,submitted:done,
+        return {ticket:code,lens,hash:stored.hash,blocking:blocking(stored.findings),originDowngraded:stored.originDowngraded,submitted:done,
           remaining:LENSES.filter(l=>!done.includes(l))};
       });
     },
-    async finalize({ticket:code,execution},session){
+    async finalize({ticket:code,execution,lenses:sent=[]},session){
       if(!EXECUTIONS.includes(execution))fail('INVALID_EXECUTION','execution must be '+EXECUTIONS.join(' or '));
+      // Lentes en la misma llamada (opcional): las mismas reglas de zana_review_lens_submit, validadas antes de tocar nada.
+      if(!Array.isArray(sent)||sent.length>LENSES.length||new Set(sent.map(l=>l?.lens)).size!==sent.length)
+        fail('INVALID_LENSES','lenses es una lista de hasta '+LENSES.length+' lentes distintos {lens,findings,evidence}');
+      for(const l of sent)validateLens(l?.lens,l?.findings,l?.evidence);
       if(!reviewerGithub.configured)fail('REVIEWER_TOKEN_MISSING','ZANA_REVIEWER_TOKEN is not set on the server');
       if(!config.reviewerLogin)fail('REVIEWER_LOGIN_MISSING','ZANA_REVIEWER_LOGIN is not set on the server');
       const mid=await remoteWrite(db=>ticketBy(db,code).mission_id);
       return exclusive(missionLock(mid),async()=>{
-        const {t,lenses,unread}=await remoteWrite(db=>{
+        const {t,lenses,unread,missing,originDowngraded}=await remoteWrite(db=>{
+          touch(db,ticketBy(db,code),session);
           expire(db);
           const row=ticketBy(db,code);
           const pages=db.prepare('SELECT page,read_at FROM review_diff_pages WHERE ticket_id=?').all(row.ticket_id);
-          return {t:row,lenses:lensRows(db,row.ticket_id),
-            unread:pages.length?pages.filter(p=>!p.read_at).map(p=>p.page):null};
+          const unread=pages.length?pages.filter(p=>!p.read_at).map(p=>p.page):null;
+          const stored=lensRows(db,row.ticket_id),originDowngraded={};
+          // Solo la sesión que tiene el ticket CLAIMED agrega lentes; en un reintento (FINALIZING o
+          // FINALIZED) valen los ya guardados.
+          const fresh=row.state==='CLAIMED'&&row.reviewer_session===session.sessionId?sent.map(l=>cleanLens(row,l)):[];
+          for(const l of fresh){
+            // Reenviar el mismo lente no duplica; un lente ya enviado no se cambia.
+            const old=stored.find(x=>x.lens===l.lens);
+            if(old&&old.hash!==l.hash)fail('LENS_ALREADY_SUBMITTED','lens '+l.lens+' ya se envió con otro contenido: quítalo de lenses y vuelve a llamar zana_review_finalize');
+            if(l.originDowngraded.length)originDowngraded[l.lens]=l.originDowngraded;
+          }
+          const add=fresh.filter(l=>!stored.some(x=>x.lens===l.lens));
+          const missing=LENSES.filter(l=>![...stored,...add].some(x=>x.lens===l));
+          // Todo o nada: los lentes de esta llamada se guardan solo si con ellos se puede finalizar
+          // (los 4 entre lo enviado antes y lo de ahora, y el diff leído completo).
+          if(add.length&&!missing.length&&unread?.length===0)for(const l of add)saveLens(db,row,l);
+          return {t:row,lenses:lensRows(db,row.ticket_id),unread,missing,originDowngraded};
         });
         if(t.state==='FINALIZED')return {ticket:code,state:'FINALIZED',verdict:t.verdict,githubReviewId:t.github_review_id,published:true};
-        if(!['CLAIMED','FINALIZING'].includes(t.state))fail('TICKET_NOT_CLAIMED','ticket is '+t.state);
+        if(!['CLAIMED','FINALIZING'].includes(t.state))notClaimed(t);
         if(t.reviewer_session!==session.sessionId)fail('NOT_REVIEWER','only the session that claimed the ticket may finalize');
-        const missing=LENSES.filter(l=>!lenses.some(x=>x.lens===l));
-        if(missing.length)fail('LENSES_INCOMPLETE','missing lenses: '+missing.join(', '));
-        if(unread===null)fail('DIFF_NOT_FULLY_READ','no diff manifest recorded; read the diff with zana_review_diff');
-        if(unread.length)fail('DIFF_NOT_FULLY_READ','unread diff pages: '+unread.join(', '));
+        if(missing.length)fail('LENSES_INCOMPLETE','faltan '+missing.join(', ')+'; envíalos en lenses');
+        const again=' y repite esta llamada (los lenses de una llamada rechazada no se guardan)';
+        if(unread===null)fail('DIFF_NOT_FULLY_READ','no diff manifest recorded; read the diff with zana_review_diff'+again);
+        if(unread.length)fail('DIFF_NOT_FULLY_READ','unread diff pages: '+unread.join(', ')+'; léelas con zana_review_diff'+again);
         const pull=await github.pull(t.repo,t.pr_number);
         const head=String(pull?.head?.sha??'');
         if(head!==t.sha&&t.github_review_id===null){
@@ -581,12 +758,15 @@ export function createReview({github,reviewerGithub,config,checks,remoteWrite,re
           }
           if(changed)db.prepare('INSERT OR IGNORE INTO review_archive(mission_id,review_id,content,created_at) VALUES(?,?,?,?)')
             .run(t.mission_id,t.ticket_id,JSON.stringify(archived),nowIso());
+          db.prepare('DELETE FROM metadata WHERE key=?').run(REMIND_KEY+t.ticket_id);
           return changed;
         });
         if(!done)return inconsistent(['review','zana/4r']);
         if(events)void events.flush();
         return {ticket:code,state:'FINALIZED',published:true,event,githubReviewId:reviewId,reviewUrl,adoptedExistingReview:adopted,
-          status:{context:'zana/4r',state:statusState},sha:t.sha,lensHashes:Object.fromEntries(ordered.map(l=>[l.lens,l.hash]))};
+          status:{context:'zana/4r',state:statusState},sha:t.sha,lensHashes:Object.fromEntries(ordered.map(l=>[l.lens,l.hash])),
+          // PREEXISTING de los lenses de esta llamada que el servidor guardó como UNKNOWN (índices por lente).
+          ...(Object.keys(originDowngraded).length?{originDowngraded}:{})};
       });
     },
     // Live tickets (after expiry) whose submitted lenses carry a non-PREEXISTING BLOCKER or CRITICAL.

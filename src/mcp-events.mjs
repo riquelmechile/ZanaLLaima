@@ -18,8 +18,15 @@ export const REVIEW_DONE_EVENT='zana.review.done';
 export const PROJECT_MILESTONE_EVENT='zana.project.milestone_done';
 export const PROJECT_DELIVERY_EVENT='zana.project.ready_to_deliver';
 const PROJECT_EVENTS=[PROJECT_MILESTONE_EVENT,PROJECT_DELIVERY_EVENT];
+const EVENT_NAMES=[REVIEW_EVENT,REVIEW_DONE_EVENT,...PROJECT_EVENTS];
 const SUB='zana:evsub:',OUT='zana:evout:';
-const MAX_TTL_MS=7*86_400_000,MAX_SUBSCRIPTIONS_PER_CLIENT=4,MAX_OUTSTANDING=200,MAX_ATTEMPTS=5,HISTORY_MS=7*86_400_000;
+const MAX_TTL_MS=30*86_400_000,MAX_SUBSCRIPTIONS_PER_CLIENT=16,MAX_OUTSTANDING=200,MAX_ATTEMPTS=5,HISTORY_MS=7*86_400_000;
+// Las filas anteriores a la renovación deslizante no guardan su TTL: valían 7 días.
+const LEGACY_TTL_MS=7*86_400_000;
+// Vencimiento blando: una suscripción vencida sigue recibiendo avisos durante la gracia.
+const GRACE_MS=30*86_400_000;
+// Avisos sin destinatario: se guardan por cliente hasta que alguien se suscriba.
+const MAX_UNDELIVERED_PER_CLIENT=50,UNDELIVERED_MS=7*86_400_000;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const fail=(code,msg)=>{const e=new Error(code+': '+msg);e.code=code;throw e;};
 const hash=v=>createHash('sha256').update(v).digest('hex');
@@ -85,7 +92,44 @@ const rows=(db,prefix)=>db.prepare('SELECT value FROM metadata WHERE key LIKE ?'
 const put=(db,prefix,row)=>db.prepare('INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(prefix+row.id,JSON.stringify(row));
 const del=(db,prefix,id)=>db.prepare('DELETE FROM metadata WHERE key=?').run(prefix+id);
 const live=(s,now)=>Date.parse(s.expiresAt)>now;
+// Viva o en gracia: mientras sea utilizable se le siguen entregando avisos.
+const usable=(s,now)=>Date.parse(s.expiresAt)+GRACE_MS>now;
+const nameOf=x=>x.name??REVIEW_EVENT;
+const ttlOf=s=>Number.isInteger(s.ttlMs)&&s.ttlMs>=60_000?Math.min(MAX_TTL_MS,s.ttlMs):LEGACY_TTL_MS;
 const terminal=d=>d.state==='ACCEPTED'||d.state==='FAILED';
+const held=d=>d.state==='UNDELIVERED';
+// Guarda un aviso que se quedó sin suscripción (estado UNDELIVERED, sin subId) para
+// entregarlo cuando el cliente vuelva a suscribirse a ese nombre. Tope por cliente:
+// se botan los más viejos.
+function hold(db,d,clientId,now){
+  const id=d.notice??d.id;
+  del(db,OUT,d.id);
+  // El mismo aviso ya está guardado, en camino o entregado por otra suscripción: no se repite.
+  // Si solo quedó una copia fallida, se guarda de nuevo encima.
+  if(id!==d.id&&rows(db,OUT).some(x=>x.id===id&&x.state!=='FAILED'))return;
+  put(db,OUT,{...d,id,subId:null,ownerClient:clientId,state:'UNDELIVERED',attempts:0,nextAt:now,lastStatus:null,
+    terminalAt:null,queuedAt:d.queuedAt??now});
+  const mine=rows(db,OUT).filter(x=>held(x)&&x.ownerClient===clientId).sort((a,b)=>b.queuedAt-a.queuedAt||a.id.localeCompare(b.id));
+  for(const old of mine.slice(MAX_UNDELIVERED_PER_CLIENT))del(db,OUT,old.id);
+}
+// Borra una suscripción. Con keep, sus avisos sin entregar quedan guardados si al
+// cliente no le queda otra suscripción utilizable para ese nombre (las demás ya
+// tienen su propia copia); si no, se cierran.
+function dropSub(db,sub,now,keep=true){
+  del(db,SUB,sub.id);
+  const covered=!keep||rows(db,SUB).some(s=>s.ownerClient===sub.ownerClient&&nameOf(s)===nameOf(sub)&&usable(s,now));
+  for(const d of rows(db,OUT))if(d.subId===sub.id&&!terminal(d)){
+    if(covered)put(db,OUT,{...d,state:'FAILED',terminalAt:now,failureReason:'SUBSCRIPTION_INACTIVE'});
+    else hold(db,d,sub.ownerClient,now);
+  }
+}
+// Limpieza: suscripciones pasadas de la gracia, historial viejo y avisos guardados caducados.
+function sweep(db,now){
+  for(const s of rows(db,SUB))if(!usable(s,now))dropSub(db,s,now,false);
+  for(const d of rows(db,OUT)){
+    if(terminal(d)?now-(d.terminalAt??0)>=HISTORY_MS:held(d)&&now-(d.queuedAt??0)>=UNDELIVERED_MS)del(db,OUT,d.id);
+  }
+}
 const subId=({clientId,host},url,name=REVIEW_EVENT)=>'sub_'+hash([clientId,host,url,name].join('\n')).slice(0,32);
 // El filtro del anfitrión debe nombrar su propio host: la identidad sale del OAuth, no del filtro.
 function check(identity,input){
@@ -139,29 +183,45 @@ export async function subscribeEvent({rw,post=safeWebhookPost,identity,input,now
   }
   const expiresAt=iso(now()+ttl);
   await rw(db=>{
+    const t=now();
+    sweep(db,t);
+    // Con el tope lleno no se falla: la nueva reemplaza a la más antigua del mismo
+    // nombre o, si no hay, a la más antigua del cliente (la que lleva más sin renovarse).
     const mine=rows(db,SUB).filter(s=>s.ownerClient===identity.clientId&&s.id!==id);
-    for(const old of mine.filter(s=>!live(s,now())))del(db,SUB,old.id);
-    if(mine.filter(s=>live(s,now())).length>=MAX_SUBSCRIPTIONS_PER_CLIENT)fail('EVENT_SUBSCRIPTION_LIMIT','Too many event subscriptions for this client');
-    put(db,SUB,{schema:'zana.evsub.v1',id,ownerClient:identity.clientId,host:identity.host,name:input.name,url,secret,expiresAt,verifiedAt:iso(now())});
+    if(mine.length>=MAX_SUBSCRIPTIONS_PER_CLIENT){
+      const age=s=>Date.parse(s.verifiedAt),same=mine.filter(s=>nameOf(s)===input.name);
+      dropSub(db,(same.length?same:mine).sort((a,b)=>age(a)-age(b)||a.id.localeCompare(b.id))[0],t);
+    }
+    put(db,SUB,{schema:'zana.evsub.v1',id,ownerClient:identity.clientId,host:identity.host,name:input.name,url,secret,expiresAt,ttlMs:ttl,verifiedAt:iso(t)});
+    // Los avisos guardados de este cliente para este nombre salen en el siguiente vaciado.
+    for(const d of rows(db,OUT))if(held(d)&&d.ownerClient===identity.clientId&&nameOf(d)===input.name)
+      put(db,OUT,{...d,subId:id,state:'PENDING',attempts:0,nextAt:t});
   });
   return {id,refreshBefore:iso(Date.parse(expiresAt)-Math.floor(ttl/4)),cursor:null,truncated:false};
 }
 
-export function unsubscribeEvent(db,{identity,input}){
+export function unsubscribeEvent(db,{identity,input,now=Date.now()}){
   check(identity,input);
   const id=subId(identity,validCallback(input.delivery?.url).toString(),input.name);
   const found=rows(db,SUB).find(s=>s.id===id&&s.ownerClient===identity.clientId);
   if(found){
-    del(db,SUB,id);
+    // Lo que no alcanzó a salir queda guardado para la próxima suscripción; el resto se borra.
+    dropSub(db,found,now);
     for(const d of rows(db,OUT))if(d.subId===id)del(db,OUT,d.id);
   }
   return {};
 }
 
-// Encola un aviso por cada suscripción vigente del cliente dueño del ticket.
-// Va en la misma transacción que emite el ticket. Devuelve cuántos encoló.
-export function queueEvent(db,{clientId,ticketId,name=REVIEW_EVENT,data=null,now=Date.now()}){
+// Encola un aviso por cada suscripción utilizable (viva o en gracia) del cliente
+// dueño del ticket. Va en la misma transacción que emite el ticket. Devuelve
+// cuántos encoló para entrega inmediata. Si el cliente no tiene ninguna
+// suscripción para ese nombre, el aviso no se descarta: queda guardado
+// (UNDELIVERED, no cuenta en el resultado) hasta que se suscriba.
+// `reminder` (entero >= 1, opcional) entra en el hash del id: un recordatorio del mismo ticket
+// no se deduplica contra el aviso original. Sin `reminder` el id no cambia.
+export function queueEvent(db,{clientId,ticketId,name=REVIEW_EVENT,data=null,now=Date.now(),reminder=null}){
   const project=PROJECT_EVENTS.includes(name);
+  if(reminder!==null&&(!Number.isSafeInteger(reminder)||reminder<1))fail('INVALID_EVENT_POINTER','reminder debe ser un entero >= 1');
   if(![REVIEW_EVENT,REVIEW_DONE_EVENT,...PROJECT_EVENTS].includes(name))fail('UNKNOWN_EVENT','Unknown event');
   if(name===REVIEW_DONE_EVENT&&(!data||!['APPROVE','REQUEST_CHANGES','EXPIRED'].includes(data.verdict)))fail('INVALID_EVENT_POINTER','Invalid review verdict');
   if(project){
@@ -172,17 +232,30 @@ export function queueEvent(db,{clientId,ticketId,name=REVIEW_EVENT,data=null,now
   }else if(!UUID.test(String(ticketId)))fail('INVALID_EVENT_POINTER','El aviso solo lleva el id del ticket');
   const key=project?JSON.stringify(name===PROJECT_MILESTONE_EVENT?
     [data.projectId,data.milestoneId,data.revision]:[data.projectId,data.revision]):ticketId;
-  const all=rows(db,OUT);
-  for(const old of all)if(terminal(old)&&now-(old.terminalAt??0)>=HISTORY_MS)del(db,OUT,old.id);
-  let added=0,outstanding=all.filter(d=>!terminal(d)).length;
-  for(const sub of rows(db,SUB).filter(s=>s.ownerClient===clientId&&live(s,now)&&(s.name??REVIEW_EVENT)===name)){
-    const id='evt_'+hash(sub.id+':'+(name===REVIEW_DONE_EVENT||project?name+':':'')+key).slice(0,32);
-    if(all.some(d=>d.id===id))continue;
+  sweep(db,now);
+  const all=rows(db,OUT),subs=rows(db,SUB).filter(s=>s.ownerClient===clientId&&usable(s,now)&&nameOf(s)===name);
+  let added=0,notice=null,outstanding=all.filter(d=>!terminal(d)&&!held(d)).length;
+  const row=id=>({schema:'zana.evout.v1',id,notice,ticketId:project?null:ticketId,name,
+    data:project?Object.fromEntries(Object.keys(data).map(k=>[k,data[k]])):
+      name===REVIEW_DONE_EVENT?{ticketId,verdict:data.verdict}:{ticketId},
+    attempts:0,nextAt:now,lastStatus:null,terminalAt:null,queuedAt:now});
+  // La primera vuelta es una suscripción de mentira: con la misma fórmula sale `notice`,
+  // el id del aviso sin importar la suscripción. Con él se guarda el aviso sin
+  // destinatario y se evita duplicarlo cuando una suscripción nueva lo adopta.
+  for(const sub of [{id:'held:'+clientId,held:true},...subs]){
+    const id='evt_'+hash(sub.id+':'+(name===REVIEW_DONE_EVENT||project?name+':':'')+key+(reminder?':r'+reminder:'')).slice(0,32);
+    if(sub.held){
+      notice=id;
+      // Un recordatorio sin suscripción no apila otro aviso guardado del mismo ticket.
+      if(!subs.length&&!all.some(d=>d.id===id||(reminder&&held(d)&&d.ticketId===ticketId&&nameOf(d)===name)))hold(db,{...row(id),subId:null},clientId,now);
+      continue;
+    }
+    // Tampoco sale el aviso simple de un ticket si esta suscripción ya tiene en camino
+    // otro aviso de ese ticket (un recordatorio guardado que acaba de adoptar).
+    if(all.some(d=>d.id===id||(d.subId===sub.id&&(d.notice===notice||
+      (!reminder&&!project&&!terminal(d)&&d.ticketId===ticketId&&nameOf(d)===name)))))continue;
     if(outstanding>=MAX_OUTSTANDING)fail('EVENT_BACKLOG_LIMIT','MCP event backlog limit reached');
-    put(db,OUT,{schema:'zana.evout.v1',id,subId:sub.id,ticketId:project?null:ticketId,name,
-      data:project?Object.fromEntries(Object.keys(data).map(k=>[k,data[k]])):
-        name===REVIEW_DONE_EVENT?{ticketId,verdict:data.verdict}:{ticketId},
-      state:'PENDING',attempts:0,nextAt:now,lastStatus:null,terminalAt:null});
+    put(db,OUT,{...row(id),subId:sub.id,state:'PENDING'});
     outstanding++;added++;
   }
   return added;
@@ -194,9 +267,12 @@ export async function flushEvents({rw,post=safeWebhookPost,now=()=>Date.now(),li
   let attempted=0;
   for(let n=0;n<Math.min(20,limit);n++){
     const item=await rw(db=>{
-      const t=now(),subs=rows(db,SUB);
-      for(const next of rows(db,OUT).filter(d=>!terminal(d)&&d.nextAt<=t).sort((a,b)=>a.nextAt-b.nextAt)){
-        const sub=subs.find(s=>s.id===next.subId&&live(s,t));
+      const t=now();
+      if(n===0)sweep(db,t);
+      const subs=rows(db,SUB);
+      // Los avisos guardados (UNDELIVERED) no salen hasta que una suscripción los adopte.
+      for(const next of rows(db,OUT).filter(d=>!terminal(d)&&!held(d)&&d.nextAt<=t).sort((a,b)=>a.nextAt-b.nextAt)){
+        const sub=subs.find(s=>s.id===next.subId&&usable(s,t));
         if(!sub||next.attempts>=MAX_ATTEMPTS){
           put(db,OUT,{...next,state:'FAILED',terminalAt:t,failureReason:sub?'ATTEMPTS_EXHAUSTED':'SUBSCRIPTION_INACTIVE'});
           continue;
@@ -218,8 +294,16 @@ export async function flushEvents({rw,post=safeWebhookPost,now=()=>Date.now(),li
       const current=rows(db,OUT).find(d=>d.id===delivery.id);
       if(!current||current.state!=='SENDING'||current.attempts!==delivery.attempts)return;
       const t=now(),accepted=status!==null&&status>=200&&status<300;
-      if(accepted)put(db,OUT,{...current,state:'ACCEPTED',lastStatus:status,terminalAt:t});
-      else if(status===410||status===413||current.attempts>=MAX_ATTEMPTS)put(db,OUT,{...current,state:'FAILED',lastStatus:status,terminalAt:t});
+      const fresh=rows(db,SUB).find(s=>s.id===sub.id);
+      if(accepted){
+        put(db,OUT,{...current,state:'ACCEPTED',lastStatus:status,terminalAt:t});
+        // Renovación deslizante: una entrega aceptada prueba que el monitor sigue ahí.
+        if(fresh&&t+ttlOf(fresh)>Date.parse(fresh.expiresAt))put(db,SUB,{...fresh,expiresAt:iso(t+ttlOf(fresh))});
+      }
+      // 410: el anfitrión dio de baja ese callback. Se borra la suscripción y el aviso
+      // queda guardado para la próxima, salvo que otra suscripción ya lo reciba.
+      else if(status===410)dropSub(db,fresh??sub,t);
+      else if(status===413||current.attempts>=MAX_ATTEMPTS)put(db,OUT,{...current,state:'FAILED',lastStatus:status,terminalAt:t});
       else put(db,OUT,{...current,state:'PENDING',lastStatus:status,nextAt:t+Math.min(300_000,5000*2**(current.attempts-1))});
     });
   }
@@ -228,16 +312,27 @@ export async function flushEvents({rw,post=safeWebhookPost,now=()=>Date.now(),li
 
 // Cuentas para el operador. Un 2xx del anfitrión solo dice que recibió el
 // aviso; que haya despertado se ve cuando una sesión nueva reclama el ticket.
+// undelivered: avisos guardados sin destinatario. graced: suscripciones vencidas que
+// siguen recibiendo. missing: eventos del catálogo sin ninguna suscripción utilizable.
+// Solo cuentas y nombres de evento: nunca URLs, secretos ni ids de cliente.
 export function eventStatus(db,{now=Date.now()}={}){
-  const out=rows(db,OUT);
-  return {subscriptions:rows(db,SUB).filter(s=>live(s,now)).length,pending:out.filter(d=>!terminal(d)).length,
-    accepted:out.filter(d=>d.state==='ACCEPTED').length,failed:out.filter(d=>d.state==='FAILED').length};
+  const out=rows(db,OUT),subs=rows(db,SUB);
+  return {subscriptions:subs.filter(s=>live(s,now)).length,pending:out.filter(d=>!terminal(d)&&!held(d)).length,
+    accepted:out.filter(d=>d.state==='ACCEPTED').length,failed:out.filter(d=>d.state==='FAILED').length,
+    undelivered:out.filter(d=>held(d)&&now-(d.queuedAt??0)<UNDELIVERED_MS).length,
+    graced:subs.filter(s=>!live(s,now)&&usable(s,now)).length,missing:missingEvents(db,{now})};
+}
+// Nombres del catálogo sin suscripción viva ni en gracia; con clientId, solo las de ese cliente.
+export function missingEvents(db,{clientId=null,now=Date.now()}={}){
+  const subs=rows(db,SUB).filter(s=>usable(s,now)&&(clientId===null||s.ownerClient===clientId));
+  return EVENT_NAMES.filter(name=>!subs.some(s=>nameOf(s)===name));
 }
 
-// Cliente OAuth revocado: se borran sus suscripciones y sus avisos pendientes se cierran.
+// Cliente OAuth revocado: se borran sus suscripciones, sus avisos pendientes se
+// cierran y los guardados se botan.
 export function dropClientEvents(db,{clientId,now=Date.now()}){
-  const gone=new Set(rows(db,SUB).filter(s=>s.ownerClient===clientId).map(s=>s.id));
-  for(const id of gone)del(db,SUB,id);
-  for(const d of rows(db,OUT))if(gone.has(d.subId)&&!terminal(d))put(db,OUT,{...d,state:'FAILED',terminalAt:now,failureReason:'SUBSCRIPTION_INACTIVE'});
-  return gone.size;
+  const gone=rows(db,SUB).filter(s=>s.ownerClient===clientId);
+  for(const sub of gone)dropSub(db,sub,now,false);
+  for(const d of rows(db,OUT))if(held(d)&&d.ownerClient===clientId)del(db,OUT,d.id);
+  return gone.length;
 }

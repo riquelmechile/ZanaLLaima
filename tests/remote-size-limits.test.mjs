@@ -29,7 +29,8 @@ test('line budget: lockfiles and .zanallaima.json do not count; truncated is ove
 });
 
 test('size limits: budget, extension, reviewer refusal, diff cap and delivery status',async()=>{
-  const f=await remoteFixture();
+  // Límite explícito de 400; el valor por defecto (1200) se prueba en tests/limits-defaults.test.mjs.
+  const f=await remoteFixture({envExtra:{ZANA_PR_LINE_BUDGET:'400'}});
   try{
     const {author,missionId}=await f.authorReady();
     // Under budget (default fake: one file of 10 lines): ticket with lineBudget and diffBytes.

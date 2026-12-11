@@ -46,12 +46,11 @@ test('C1: completed code unit + REQUEST_CHANGES -> correction unit -> new ticket
       arguments:{owner:'o',repo:'r',branch,path:'src/sum.mjs',content:'a+b',message:'fix'}},author);
     assert.equal(Boolean(w.error||w.isError),false,JSON.stringify(w));
     f.api.state.push(branch,sha('b'));f.api.state.green(sha('b'));
-    // W3 order: the correction unit is completed before the new ticket.
-    assert.match((await f.call('zana_review_request',{missionId},author)).error??'',/UNIT_STILL_RUNNING/);
-    const c2=await f.call('zana_complete_unit',{unitId:corr.unitId,token:cp.token,leaseGeneration:cp.leaseGeneration,outcome:outcome(sha('b'))},author);
-    assert.equal(c2.error,undefined,c2.error);
+    // Vía rápida (0.11): con checks verdes zana_review_request completa sola la unidad de corrección
+    // RUNNING de la sesión autora y emite el ticket (antes respondía UNIT_STILL_RUNNING).
     const t2=await f.call('zana_review_request',{missionId},author);
     assert.equal(t2.error,undefined,t2.error);
+    assert.deepEqual(t2.completedUnits,[corr.unitId]);
     assert.equal((await review(f,t2.ticket,await f.session())).event,'APPROVE');
     assert.equal((await f.call('zana_merge',{missionId},author)).state,'MERGED');
   }finally{await f.cleanup();}

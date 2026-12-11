@@ -53,10 +53,15 @@ export function remoteConfig(env=process.env){
   }catch{}
   return Object.freeze({repos,reviewerLogin,publicOrigin,distinctReviewerClient:distinct==='true',githubFullAccess:full==='true',
     claimTtlMinutes:int(env.ZANA_TICKET_CLAIM_TTL_MINUTES,240,10,10080,'ZANA_TICKET_CLAIM_TTL_MINUTES'),
+    // Claim sin actividad de la revisora: vuelve a OPEN (0 = desactivado). Recordatorio de un ticket OPEN sin reclamar.
+    reviewClaimIdleMinutes:int(env.ZANA_REVIEW_CLAIM_IDLE_MINUTES,20,0,240,'ZANA_REVIEW_CLAIM_IDLE_MINUTES'),
+    reviewRemindMinutes:int(env.ZANA_REVIEW_REMIND_MINUTES,15,1,240,'ZANA_REVIEW_REMIND_MINUTES'),
+    // Horas sin actividad tras las que zana_mission_init estaciona sola la misión que ocupa el slot (0 = desactivado).
+    missionIdleParkHours:int(env.ZANA_MISSION_IDLE_PARK_HOURS,6,0,720,'ZANA_MISSION_IDLE_PARK_HOURS'),
     toolDeadlineMs:int(env.ZANA_TOOL_DEADLINE_MS,45000,5000,300000,'ZANA_TOOL_DEADLINE_MS'),checksWorkflow,requiredChecks,repoChecks,mergeEnabled:merge==='true',mergeMethod,
     ticketTtlMinutes:int(env.ZANA_TICKET_TTL_MINUTES,120,5,1440,'ZANA_TICKET_TTL_MINUTES'),
     reviewMaxDiffBytes:int(env.ZANA_REVIEW_MAX_DIFF_BYTES,1_800_000,100_000,1_900_000,'ZANA_REVIEW_MAX_DIFF_BYTES'),
-    prLineBudget:int(env.ZANA_PR_LINE_BUDGET,400,50,5000,'ZANA_PR_LINE_BUDGET'),
+    prLineBudget:int(env.ZANA_PR_LINE_BUDGET,1200,50,5000,'ZANA_PR_LINE_BUDGET'),
     apiUrl,downstreamUrl,toolsets,
     downstreamTimeoutMs:int(env.ZANA_DOWNSTREAM_TIMEOUT_MS,30000,1000,300000,'ZANA_DOWNSTREAM_TIMEOUT_MS'),
     authorToken:env.ZANA_DOWNSTREAM_GITHUB_TOKEN||null,reviewerToken:env.ZANA_REVIEWER_TOKEN||null,

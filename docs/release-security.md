@@ -1,10 +1,10 @@
 # Fase 5: auditoría de CI, seguridad del repositorio y release
 
-**Versión del proyecto: ZanaLLaima 0.10.0 (alfa).** Firma CI por `workflow_run` en `ci-attestation.yml`, política **main-only** y reviewer humano requerido en el environment `ci-attestation`.
+**Versión del proyecto: ZanaLLaima 0.11.0 (alfa).** Firma CI por `workflow_run` en `ci-attestation.yml`, política **main-only** y reviewer humano requerido en el environment `ci-attestation`.
 
-## Qué es la release 0.10.0 y qué no
+## Qué es la release 0.11.0 y qué no
 
-ZanaLLaima 0.10.0 es una alfa para una instancia por operador. Incluye orquestador de hitos B1–C6, gate de entrega D1/D2, eventos de proyecto E1 y tickets expirados F1/F2; el servidor con 59 tools y schemaVersion 8 está desplegado en Oracle desde el 18 nov 2026. Se observó en vivo ticket → review.ready → 4R → review.done → adopción → merge en content-engine-harness PR #1 (13 nov), y el monitor revisor en PR #3 (14 nov). **No se han observado en vivo** una corrida completa de hitos de un proyecto real, los eventos de proyecto ni la entrega. El tag/release 0.10.0 no se crea en este PR: requieren CI, revisión y acción posterior del operador.
+ZanaLLaima 0.11.0 es una alfa para una instancia por operador. Incluye orquestador de hitos B1–C6, gate de entrega D1/D2, eventos de proyecto E1 y tickets expirados F1/F2; ese servidor, con 59 tools y schemaVersion 8, está desplegado en Oracle desde el 18 nov 2026, antes de esta versión. La 0.11.0 agrega la vía rápida: `zana_mission_init` con `objective` y `github` → escribir → PR → `zana_review_request` → `zana_merge`, con la unidad, el lease, los checks y el cierre a cargo del servidor. Está implementada y probada, **sin observación en vivo**, y este documento no afirma que esté desplegada. No cambia ninguna compuerta: escritura solo en la rama de la misión, merge solo con CI verde y review de la cuenta revisora sobre el SHA exacto, revisión en una sesión distinta y de solo lectura. Siguen siendo 59 tools. Se observó en vivo ticket → review.ready → 4R → review.done → adopción → merge en content-engine-harness PR #1 (13 nov), y el monitor revisor en PR #3 (14 nov). **No se han observado en vivo** una corrida completa de hitos de un proyecto real, los eventos de proyecto ni la entrega. El tag/release 0.11.0 no se crea en este PR: requieren CI, revisión y acción posterior del operador.
 
 No es una auditoría independiente ni un servicio multiusuario. El panel confía en que el anfitrión respete la visibilidad app-only y no entregue `_meta` al modelo: un host que filtrara `_meta` y expusiera la tool app-only rompería esa garantía. La revisión sigue separando sesiones y credenciales bajo un mismo dueño; no demuestra independencia organizacional.
 

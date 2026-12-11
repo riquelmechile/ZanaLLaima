@@ -1,3 +1,16 @@
+## 0.11.0: vía rápida (11 dic 2026)
+
+**Implementado y probado:** misión que arranca sola, lease automático, estacionamiento de misiones ociosas, `zana_review_request` que inicia checks y completa la unidad, `zana_merge` que cierra y archiva, revisión en una llamada, tickets y avisos que se recuperan solos, `pending` en `zana_session_status`, checks con el CI propio del repo y plan tolerante.
+**Pendiente de observar en vivo:** una misión completa por la vía rápida desde ChatGPT, la liberación de un ticket ocioso, la entrega de avisos guardados y el efecto de las anotaciones nuevas en los avisos de aprobación del anfitrión. No equiparar tests locales con ejecución en vivo.
+
+Pendientes abiertos de 0.11.0:
+
+- [ ] Varias misiones a la vez (una por repositorio): hoy existe un único slot global.
+- [ ] Un solo evento para el monitor autor, en vez de tres suscripciones.
+- [ ] Modelo solicitado configurable por entorno.
+
+<!-- HISTORICAL_VERSIONS_START -->
+
 ## 0.10.0: orquestador de hitos y continuidad (18 nov 2026)
 
 **Implementado, probado y desplegado en Oracle:** orquestador de hitos B1–C6, `zana_project_run_start`, `zana_project_next`, `zana_project_reconcile`, `zana_project_run_cancel`, y gate de entrega `zana_project_delivery_status` (D1, D2).
@@ -12,7 +25,6 @@ Pendientes abiertos de 0.10.0:
 - [ ] Observar una corrida de hitos completa en un proyecto real, sus eventos y la entrega.
 - [ ] Observar `zana_bootstrap_setup` con un repositorio nuevo.
 
-<!-- HISTORICAL_VERSIONS_START -->
 
 ## 0.9.0: del plan al repositorio revisado (12 nov 2026)
 

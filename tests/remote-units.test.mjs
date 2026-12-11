@@ -193,7 +193,7 @@ test('remote config fails closed',()=>{
   assert.equal(c.mergeEnabled,true);
   assert.equal(c.ticketTtlMinutes,120);
   assert.equal(c.reviewMaxDiffBytes,1_800_000);
-  assert.equal(c.prLineBudget,400);
+  assert.equal(c.prLineBudget,1200);
   assert.equal(repoAllowed(c,'o/X'),true);
   assert.equal(repoAllowed(c,'p/q'),false);
   for(const [env,re] of [[{ZANA_GITHUB_REPOS:'bad'},/invalid repository/],[{ZANA_REVIEWER_LOGIN:'-x'},/login/],

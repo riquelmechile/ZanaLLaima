@@ -118,10 +118,13 @@ test('R3: check-run and zana/4r edge cases, draft PR, expired lease',async()=>{
     f.api.state.pulls[0].draft=true;
     const d=await f.call('zana_delivery_status',{missionId},author);
     assert.ok(d.blockers.some(b=>/not mergeable \(draft\)/.test(b)));
-    // With the lease live the write goes through; once it expired it cannot write.
+    // With the lease live the write goes through. 0.11: el lease vencido de la propia sesión autora se
+    // renueva solo al escribir (sin gastar intento); antes respondía NO_RUNNING_UNIT.
     assert.equal(isErr(await ds(f,'create_or_update_file',{owner:'o',repo:'r',branch,path:'a',content:'x',message:'m'},author,missionId)),false);
     await transact(m=>{m.units.find(u=>u.id==='code').run.expiresAt=new Date(Date.now()-1000).toISOString();m.revision++;return m;});
-    assert.match(errText(await ds(f,'create_or_update_file',{owner:'o',repo:'r',branch,path:'a',content:'x',message:'m'},author,missionId)),/NO_RUNNING_UNIT/);
+    assert.equal(isErr(await ds(f,'create_or_update_file',{owner:'o',repo:'r',branch,path:'a',content:'x',message:'m'},author,missionId)),false);
+    const revived=(await f.call('zana_mission_status',{},author)).units.find(u=>u.id==='code');
+    assert.ok(revived.attempts===1&&Date.parse(revived.expiresAt)>Date.now());
     void packet;
   }finally{await f.cleanup();}
 });

@@ -2,6 +2,50 @@
 
 ## [Sin publicar]
 
+## [0.11.0] - 2026-12-11
+
+Vía rápida: el servidor maneja solo la maquinaria (unidad, lease, checks, cierre, avisos) y el modelo queda con cinco pasos: `zana_mission_init` → escribir → PR → `zana_review_request` → `zana_merge`. Las tools anteriores siguen funcionando. No cambia ninguna compuerta: escritura solo en la rama de la misión, merge solo con CI verde y review de la cuenta revisora sobre el SHA exacto, revisión en una sesión distinta y de solo lectura.
+
+### Autor
+
+- `zana_mission_init` acepta solo `objective` y `github`: unidad `code` por defecto, presupuesto de vía rápida (lease de 1 h, misión de 7 días, 8 rondas de revisión) y unidad arrancada para la sesión que llama. La respuesta trae `unit` y `next`. Los errores de validación terminan con un ejemplo mínimo.
+- Lease automático: al escribir por `zana_ds_github` o completar, el servidor renueva o recupera el lease de la sesión autora sin gastar intentos y arranca la unidad de código lista. `zana_correction_start` y `zana_mission_adopt` dejan la unidad ligada a la sesión.
+- Slot de misión: una misión terminal se archiva sola al iniciar otra; una sin actividad por `ZANA_MISSION_IDLE_PARK_HOURS` (6 por defecto, 0 lo apaga) y sin ticket vigente se cancela y archiva con `AUTO_PARKED_IDLE`; si no, `MISSION_ACTIVE` dice qué hacer. `zana_mission_cancel` acepta `expectedMissionId`.
+- `zana_mission_status` y `zana_next_batch` sin misión responden un estado neutro en vez de error.
+- `zana_review_request` inicia los checks si faltan, espera hasta unos 30 s y responde `CHECKS_PENDING` o `CHECKS_FAILED` sin emitir ticket ni gastar ronda; con checks verdes completa sola la unidad de código.
+- `zana_merge` acepta `summary`, cierra y archiva la misión tras `MERGED` y devuelve `next` con los hitos listos de la corrida. El reintento sobre una misión ya fusionada es idempotente, igual que `zana_mission_close` y `zana_mission_archive` después del cierre automático.
+
+### Revisión
+
+- `zana_review_finalize` acepta los cuatro lentes en `lenses`, en una sola llamada; `zana_review_diff` acepta `pages`.
+- `zana_review_claim` es idempotente para la sesión que ya reclamó (antes un corte tras reclamar dejaba el ticket trabado), responde `claimed:false` cuando no hay nada pendiente, trae `procedure` y `round`, y tolera que falle la lectura de checks.
+- Tickets que se destraban solos: uno `CLAIMED` sin actividad por `ZANA_REVIEW_CLAIM_IDLE_MINUTES` (20) vuelve a `OPEN` y se reavisa; uno `OPEN` sin reclamar recibe hasta 16 recordatorios cada `ZANA_REVIEW_REMIND_MINUTES` (15) antes de `EXPIRED`.
+- Skill `zana-4r` en una sola carga, con los cuatro lentes y una regla de convergencia para las rondas siguientes.
+
+### Avisos y trabajo pendiente
+
+- Suscripciones de eventos: tope de 16 por cliente con reemplazo de la más antigua, TTL de hasta 30 días, renovación deslizante con cada entrega aceptada, 30 días de gracia tras vencer y borrado con respuesta 410.
+- Un aviso sin suscripción ya no se descarta: queda `UNDELIVERED` y se entrega cuando el cliente se suscribe. `/health` informa `undelivered`, `graced` y `missing`.
+- `zana_session_status` devuelve `pending` y `pendingHint`: revisiones listas, revisión terminada, misión activa, hitos listos, entrega lista y monitores que faltan. Una conversación nueva se pone al día con una llamada.
+
+### Checks
+
+- `zana_checks_start` ya no revienta si el workflow configurado no existe o no admite `workflow_dispatch`: usa los check runs del CI propio del repo (`fallback: REPO_CI`). Nuevos códigos `NO_CI`, `CHECKS_DISPATCH_FAILED` y `UNKNOWN_CHECK`.
+- `zana_checks_status` acepta `waitSeconds` (0 a 40) para esperar en el servidor.
+
+### Plan y límites
+
+- `zana_project_plan_draft` tolera campos de más (`ignoredFields`), normaliza textos recuperables (`normalized`), acepta `checkedAt` como alias y explica cada error con ruta y regla. La descripción de la tool trae un ejemplo con los nombres exactos.
+- Valores por defecto: presupuesto de líneas del PR 1200 (`ZANA_PR_LINE_BUDGET` sigue mandando), tope de la ronda de corrección 600 y hasta 12 rondas de revisión configurables.
+
+### Superficie MCP
+
+- `destructiveHint` queda solo en las tools que de verdad destruyen o comprometen (merge, cancelaciones, extensión de presupuesto, creación de repositorio, REST administrativo); el resto de las escrituras se declara aditivo y se agrega `openWorldHint`.
+- Instrucciones del servidor y skills `zana-odd` y `zana-project-orchestrator` reescritas para la vía rápida.
+- `cross-spawn` actualizado por la auditoría de dependencias de CI.
+
+### Incluido desde la versión anterior
+
 - Corrección por conversaciones abiertas después de 4R APPROVE en el head vigente: GraphQL paginado, nueva unidad acotada `fix-threads-*`, presupuesto de corrección existente y nuevo ticket obligatorio. Entrega bloqueada cuando queden hilos pendientes o falle su consulta.
 - `zana_merge` libera la adopción tras rechazo del merge por GitHub, sin afectar merges exitosos ni unidades con lease vivo; se documenta el cierre de hilos en la skill de orquestación.
 

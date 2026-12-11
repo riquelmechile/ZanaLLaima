@@ -995,7 +995,7 @@ test('E1: reconcile attach acreditado emite una sola vez ambos eventos',async()=
     const merged=await approvedMerge(f,m);
     assert.equal(merged.state,'MERGED');
     assert.equal(merged.run.recorded,false);
-    assert.equal(await remoteRead(db=>db.prepare("SELECT COUNT(*) n FROM metadata WHERE key LIKE 'zana:evout:%'").get().n),0,'saveRun fallido no deja cola');
+    assert.equal(await remoteRead(db=>db.prepare("SELECT COUNT(*) n FROM metadata WHERE key LIKE 'zana:evout:%' AND value LIKE '%zana.project.%'").get().n),0,'saveRun fallido no deja cola');
     await remoteWrite(db=>db.exec('DROP TRIGGER e1_fail_part'));
     fakeAllPulls(f);
     const params={repo:'o/r',expectedRevision:(await run(f)).revision,milestoneId:'core',missionId:m.id,
@@ -1027,13 +1027,13 @@ test('E1 r4: RAISE(ROLLBACK) nunca acredita el merge ni deja auditoría SUCCESS'
     const identity={clientId:f.owner.clientId,host:'zana-chatgpt'};
     await f.runtime.events.subscribe(identity,{name:'zana.project.milestone_done',
       arguments:{host:identity.host},delivery:{mode:'webhook',url:'https://hooks.example.com/roll',secret:'whsec_'+Buffer.alloc(32,7).toString('base64')}});
-    await remoteWrite(db=>db.exec("CREATE TRIGGER e1_rollback BEFORE INSERT ON metadata WHEN NEW.key LIKE 'zana:evout:%' BEGIN SELECT RAISE(ROLLBACK,'QUEUE_ROLLBACK'); END"));
+    await remoteWrite(db=>db.exec("CREATE TRIGGER e1_rollback BEFORE INSERT ON metadata WHEN NEW.key LIKE 'zana:evout:%' AND NEW.value LIKE '%zana.project.%' BEGIN SELECT RAISE(ROLLBACK,'QUEUE_ROLLBACK'); END"));
     const merged=await approvedMerge(f,m);
     assert.equal(merged.run.recorded,false,'SQLite ROLLBACK invalida la transacción');
     assert.equal((await run(f)).milestones[0].status,'RUNNING');
     const audit=await f.runtime.readAudit({missionId:m.id,limit:100});
     assert.ok(!audit.some(x=>x.tool==='zana_merge.run'&&x.outcome==='SUCCESS'&&x.detail?.transition==='DONE'));
-    assert.equal(await remoteRead(db=>db.prepare("SELECT COUNT(*) AS n FROM metadata WHERE key LIKE 'zana:evout:%'").get().n),0);
+    assert.equal(await remoteRead(db=>db.prepare("SELECT COUNT(*) AS n FROM metadata WHERE key LIKE 'zana:evout:%' AND value LIKE '%zana.project.%'").get().n),0);
     assert.ok((await run(f)).ready.includes('core')===false);
     assert.equal(started.created,true);
   }finally{await f.cleanup();}
@@ -1078,10 +1078,10 @@ test('E1 r4: fallo en segundo queueEvent revierte ambos y conserva DONE con audi
       await f.runtime.events.subscribe(identity,{name,arguments:{host:identity.host},
         delivery:{mode:'webhook',url:'https://hooks.example.com/'+name,secret:'whsec_'+Buffer.alloc(32,9).toString('base64')}});
     const m=await init(f,{milestone:{id:'core',final:true}});
-    await remoteWrite(db=>db.exec("CREATE TRIGGER fail_second_e1 BEFORE INSERT ON metadata WHEN NEW.key LIKE 'zana:evout:%' AND (SELECT COUNT(*) FROM metadata WHERE key LIKE 'zana:evout:%')=1 BEGIN SELECT RAISE(ABORT,'SECOND_EVENT_FAIL'); END"));
+    await remoteWrite(db=>db.exec("CREATE TRIGGER fail_second_e1 BEFORE INSERT ON metadata WHEN NEW.key LIKE 'zana:evout:%' AND NEW.value LIKE '%zana.project.%' AND (SELECT COUNT(*) FROM metadata WHERE key LIKE 'zana:evout:%' AND value LIKE '%zana.project.%')=1 BEGIN SELECT RAISE(ABORT,'SECOND_EVENT_FAIL'); END"));
     const merged=await approvedMerge(f,m);
     assert.equal(merged.run.runStatus,'READY_TO_DELIVER',merged.run.reason);
-    assert.equal(await remoteRead(db=>db.prepare("SELECT COUNT(*) n FROM metadata WHERE key LIKE 'zana:evout:%'").get().n),0,'SAVEPOINT deshace el primero');
+    assert.equal(await remoteRead(db=>db.prepare("SELECT COUNT(*) n FROM metadata WHERE key LIKE 'zana:evout:%' AND value LIKE '%zana.project.%'").get().n),0,'SAVEPOINT deshace el primero');
     const audit=await f.runtime.readAudit({missionId:m.id,limit:100});
     assert.ok(audit.some(x=>x.detail?.code==='PROJECT_EVENT_QUEUE_FAILED'));
   }finally{await f.cleanup();}
